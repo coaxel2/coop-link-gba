@@ -1222,11 +1222,11 @@ void Window::updateTitle(float fps) {
 		}
 	}
 	if (title.isNull()) {
-		setWindowTitle(tr("%1 - %2").arg(projectName).arg(projectVersion));
+		setWindowTitle(QStringLiteral("Coop Link GBA"));
 	} else if (fps < 0) {
-		setWindowTitle(tr("%1 - %2 - %3").arg(projectName).arg(title).arg(projectVersion));
+		setWindowTitle(QStringLiteral("Coop Link GBA - %1").arg(title));
 	} else {
-		setWindowTitle(tr("%1 - %2 (%3 fps) - %4").arg(projectName).arg(title).arg(fps).arg(projectVersion));
+		setWindowTitle(QStringLiteral("Coop Link GBA - %1 (%2 fps)").arg(title).arg(fps));
 	}
 }
 
