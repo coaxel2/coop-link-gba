@@ -14,6 +14,8 @@
 #include "VFileDevice.h"
 #include "Window.h"
 
+#include <cstdlib>
+
 #include <QFileInfo>
 #include <QFileOpenEvent>
 #include <QFontDatabase>
@@ -130,6 +132,14 @@ Window* GBAApp::newWindow() {
 	m_windows.append(w);
 	w->setAttribute(Qt::WA_DeleteOnClose);
 	w->loadConfig();
+	if (getenv("GBA_LAB")) {
+		// Pokemon Coop's test lab: never on the screen of whoever uses this computer.  Before the
+		// window's very first showing: off screen (Window::showEvent keeps it there), a tool window
+		// (no taskbar button, not in Alt+Tab) that takes no focus.
+		w->setWindowFlags(w->windowFlags() | Qt::Tool | Qt::WindowDoesNotAcceptFocus);
+		w->setAttribute(Qt::WA_ShowWithoutActivating);
+		w->move(-20000, 100);
+	}
 	w->show();
 	w->multiplayerChanged();
 	for (Window* w : m_windows) {

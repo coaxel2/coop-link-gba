@@ -1,3 +1,25 @@
+<h1 align="center">Coop Link GBA</h1>
+
+<p align="center">The Game Boy, Game Boy Color and Game Boy Advance emulator of <a href="https://github.com/coaxel2/coop-link-releases">Coop Link</a>: play the Pokémon games together online, see each other on the map, trade, battle and join a friend.</p>
+
+**Coop Link GBA is a fork of [mGBA](https://github.com/mgba-emu/mgba) 0.10.5** by endrift and the mGBA contributors.
+All credit for the emulator goes to them. It stays under the same licence, the Mozilla Public License 2.0
+(see `LICENSE`), and the Coop Link additions are under MPL 2.0 too.
+
+What Coop Link GBA adds (`src/platform/qt/GbaCoop.*` and the `Coop*.h` headers):
+
+- your friend drawn on your map in the Pokémon Game Boy and Game Boy Advance games, live, with their own look;
+- trade, real 1v1 battles over a reliable link, and "Join" (warp next to a friend), from the A menu;
+- news between players, Soul Link and level cap mods, the Roulette.
+
+No game, ROM, BIOS or save is included or distributed. You need your own legally dumped games.
+Coop Link is a fan project, not affiliated with or endorsed by Nintendo, Game Freak or The Pokémon Company.
+
+> **FR** : Coop Link GBA est l'émulateur Game Boy et GBA de Coop Link, un fork de mGBA 0.10.5 sous licence MPL 2.0.
+> Il ajoute la co-op en ligne aux jeux Pokémon : se voir sur la carte, échanger, combattre, rejoindre un ami.
+
+<hr>
+
 mGBA
 ====
 

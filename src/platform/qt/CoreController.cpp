@@ -10,6 +10,7 @@
 #include "LogController.h"
 #include "MultiplayerController.h"
 #include "Override.h"
+#include "GbaCoop.h"
 
 #include <QAbstractButton>
 #include <QDateTime>
@@ -1162,8 +1163,18 @@ void CoreController::setFramebufferHandle(int fb) {
 
 void CoreController::updateKeys() {
 	int polledKeys = m_inputController->pollEvents() | updateAutofire();
-	int activeKeys = m_activeKeys | polledKeys;
-	activeKeys |= m_threadContext.core->getKeys(m_threadContext.core) & ~m_removedKeys;
+	// The test lab's keys are let go of like the polled ones, or they would stay held.
+	static int labKeys = 0;
+	const int lab = int(GbaCoop::labKeys());
+	int activeKeys = m_activeKeys | polledKeys | lab;
+	if (GbaCoop::modsOn()) {
+		// Pokemon Coop mods: the game gets what a mod lets through of the player's own keys,
+		// never what it was given last (the mod sets them itself at each frame).
+		activeKeys = int(GbaCoop::gameKeys(uint32_t(activeKeys)));
+	} else {
+		activeKeys |= m_threadContext.core->getKeys(m_threadContext.core) & ~m_removedKeys & ~(labKeys & ~lab);
+	}
+	labKeys = lab;
 	m_removedKeys = polledKeys;
 	m_threadContext.core->setKeys(m_threadContext.core, activeKeys);
 }
@@ -1188,6 +1199,14 @@ void CoreController::finishFrame() {
 	if (!m_hwaccel) {
 		unsigned width, height;
 		m_threadContext.core->desiredVideoDimensions(m_threadContext.core, &width, &height);
+		// Pokemon Coop: the partner, drawn into the image before it is shown.
+		GbaCoop::frame(m_threadContext.core, reinterpret_cast<uint32_t*>(m_activeBuffer.data()), width, height,
+		               screenDimensions().width());
+		static bool labFast = false;
+		if (GbaCoop::labFast() != labFast) {
+			labFast = GbaCoop::labFast();
+			setSync(!labFast);
+		}
 
 		QMutexLocker locker(&m_bufferMutex);
 		memcpy(m_completeBuffer.data(), m_activeBuffer.constData(), width * height * BYTES_PER_PIXEL);

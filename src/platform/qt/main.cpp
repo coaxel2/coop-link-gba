@@ -10,6 +10,7 @@
 #include "ConfigController.h"
 #include "GBAApp.h"
 #include "Window.h"
+#include "GbaCoop.h"
 
 #include <mgba/core/version.h>
 #include <mgba/gba/interface.h>

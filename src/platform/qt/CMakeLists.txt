@@ -92,6 +92,8 @@ set(SOURCE_FILES
 	ColorPicker.cpp
 	CoreManager.cpp
 	CoreController.cpp
+	GbaCoop.cpp
+	PmdCoopRed.cpp
 	Display.cpp
 	DisplayGL.cpp
 	DisplayQt.cpp

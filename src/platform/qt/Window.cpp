@@ -5,6 +5,8 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 #include "Window.h"
 
+#include <cstdlib>
+
 #include <QKeyEvent>
 #include <QKeySequence>
 #include <QMenuBar>
@@ -760,7 +762,9 @@ void Window::showEvent(QShowEvent* event) {
 	QVariant windowPos = m_config->getQtOption("windowPos", m_playerId > 0 ? QString("player%0").arg(m_playerId) : QString());
 	bool maximized = m_config->getQtOption("maximized").toBool();
 	QRect geom = windowHandle()->screen()->availableGeometry();
-	if (!windowPos.isNull() && geom.contains(windowPos.toPoint())) {
+	if (getenv("GBA_LAB")) {
+		move(-20000, 100);  // Pokemon Coop's test lab: off screen (main.cpp), before it is visible
+	} else if (!windowPos.isNull() && geom.contains(windowPos.toPoint())) {
 		move(windowPos.toPoint());
 	} else {
 		QRect rect = frameGeometry();
