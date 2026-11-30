@@ -2593,7 +2593,80 @@ struct GbaLook : CoopLook::Game {
 		}
 		const uint8_t warp[9] = { 0x39, w.mapGroup, w.mapNum, 0xFF, uint8_t(tx), uint8_t(tx >> 8), uint8_t(ty), uint8_t(ty >> 8), 0x02 };
 		runWarp(core, *sc, warp);
+		phase = Warping;
+		frames = settled = 0;
+		toGroup = w.mapGroup;
+		toNum = w.mapNum;
+		toX = tx + 7;
+		toY = ty + 7;
 		return true;
+	}
+
+	// The warp puts this player on the other's square: then a step aside, the game's own (its
+	// collisions), as on the Game Boy: right, left, down, up, the first that moves.
+	enum Phase { Idle, Warping, Aside };
+	Phase phase = Idle;
+	int frames = 0, settled = 0, aside = 0, asideFrames = 0;
+	uint8_t toGroup = 0, toNum = 0;
+	int toX = 0, toY = 0, fromX = 0, fromY = 0;
+	uint32_t steer = 0;
+	bool playerAt(int& x, int& y) const;   // the player's square, MAP_OFFSET included
+	// Each frame, the keys the game gets: the walk aside once there.
+	uint32_t tick(uint32_t keys) {
+		if (phase == Idle) {
+			return keys;
+		}
+		const Script* sc = core && game ? script(game->code) : nullptr;
+		if (!sc) {
+			phase = Idle;
+			steer = 0;
+			return keys;
+		}
+		frames++;
+		int x = 0, y = 0;
+		const bool at = playerAt(x, y);
+		if (phase == Warping) {
+			const uint32_t sb1 = saveBlock(core, game->saveBlock1Ptr);
+			// There once the map is the other's, the player on the square, the fade over (the game
+			// lets go of the controls) and the warp's script ended; then 15 frames more, the same.
+			const bool there = onMap && at && x == toX && y == toY && sb1 >= 0x02000000 && sb1 < 0x02040000 &&
+			                   rd8(core, sb1 + 4) == toGroup && rd8(core, sb1 + 5) == toNum &&
+			                   rd8(core, game->lockControls) == 0 && rd8(core, sc->status) == 2;
+			settled = there ? settled + 1 : 0;
+			if (settled >= 15) {
+				phase = Aside;
+				aside = asideFrames = 0;
+				fromX = x;
+				fromY = y;
+			} else if (frames > 600) {
+				phase = Idle;   // the game did not take it: the player stays where it is
+			}
+			return keys;
+		}
+		// Aside: each arrow held up to 30 frames (a turn, then a step), then 24 to settle.  The
+		// step starts the moment the square changes: the arrow is let go then, one square only.
+		static const uint32_t kDirs[4] = { CoopRoulette::KeyRight, CoopRoulette::KeyLeft, CoopRoulette::KeyDown, CoopRoulette::KeyUp };
+		const bool moved = !at || x != fromX || y != fromY;
+		if (moved || aside >= 4) {
+			steer = 0;
+			if (++asideFrames > 24 || aside >= 4) {
+				phase = Idle;
+			}
+		} else if (rd8(core, game->lockControls) != 0) {
+			steer = 0;   // a script or a dialogue holds the player: wait, the same arrow after
+		} else if (++asideFrames <= 30) {
+			steer = kDirs[aside];
+		} else {
+			steer = 0;
+			if (asideFrames > 54) {
+				aside++;
+				asideFrames = 0;
+			}
+		}
+		return steered(keys);
+	}
+	uint32_t steered(uint32_t keys) const {
+		return phase == Aside ? (keys & ~0xF0u) | steer : keys;
 	}
 };
 
@@ -2640,6 +2713,16 @@ uint32_t playerObject(mCore* core, const Game& g) {
 		}
 	}
 	return 0;
+}
+
+bool GbaLook::playerAt(int& x, int& y) const {
+	const uint32_t p = core && game ? playerObject(core, *game) : 0;
+	if (!p) {
+		return false;
+	}
+	x = rds16(core, p + 0x10);
+	y = rds16(core, p + 0x12);
+	return true;
 }
 
 // Each frame: the hero's clothes in the chosen colour, where the game keeps its palette (the
@@ -2718,6 +2801,9 @@ void controlsFrame(mCore* core) {
 		keys = lk.panel.filter(keys, lk.game);
 	}
 	keys = tradeKeys(core, keys, (lk.on && lk.panel.isOpen()) || (rm.on && rm.roulette.isOpen()));
+	if (lk.on) {
+		keys = lk.game.tick(keys);   // the step aside after REJOINDRE
+	}
 	if (rm.on) {
 		rm.money.core = core;
 		keys = rm.roulette.filter(keys, rm.money);
@@ -6122,6 +6208,8 @@ uint32_t gameKeys(uint32_t keys) {
 	}
 	if (gGbOn.load()) {
 		k = gbl.steered(k);
+	} else if (gLookOn.load()) {
+		k = lk.game.steered(k);
 	}
 	if (rouletteWanted()) {
 		k = rm.roulette.between(k);
