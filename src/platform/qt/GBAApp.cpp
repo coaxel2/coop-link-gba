@@ -86,7 +86,7 @@ GBAApp::GBAApp(int& argc, char* argv[], ConfigController* config)
 	cleanupAfterUpdate();
 
 	connect(this, &GBAApp::aboutToQuit, this, &GBAApp::cleanup);
-	if (m_configController->getOption("updateAutoCheck", 0).toInt()) {
+	if (false) { // Coop Link: no update check against the original project
 		QMetaObject::invokeMethod(&m_updater, "checkUpdate", Qt::QueuedConnection);
 	}
 }

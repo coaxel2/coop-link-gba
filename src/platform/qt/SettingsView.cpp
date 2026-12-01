@@ -33,6 +33,10 @@ SettingsView::SettingsView(ConfigController* controller, InputController* inputC
 	, m_logModel(logController)
 {
 	m_ui.setupUi(this);
+	// Coop Link: the Update tab talks about the original project's releases.
+	if (m_ui.tabs->count() > 3) {
+		m_ui.tabs->item(3)->setHidden(true);
+	}
 
 	m_pageIndex[Page::AV] = 0;
 	m_pageIndex[Page::GAMEPLAY] = 1;

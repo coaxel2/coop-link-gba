@@ -38,7 +38,7 @@ AboutScreen::AboutScreen(QWidget* parent)
 		patronList.append(QString::fromUtf8(line).trimmed());
 	}
 
-	m_ui.projectName->setText(QLatin1String(projectName));
+	m_ui.projectName->setText(QStringLiteral("Coop Link GBA"));
 	m_ui.projectVersion->setText(QLatin1String(projectVersion));
 
 	{
@@ -50,25 +50,25 @@ AboutScreen::AboutScreen(QWidget* parent)
 
 	{
 		QString description = m_ui.description->text();
-		description.replace("{projectName}", QLatin1String(projectName));
+		description = QStringLiteral("Coop Link GBA is an open-source Game Boy Advance emulator, based on mGBA (Mozilla Public License 2.0).");
 		m_ui.description->setText(description);
 	}
 
 	{
 		QString extraLinks = m_ui.extraLinks->text();
-		extraLinks.replace("{gitBranch}", tree);
+		Q_UNUSED(tree); extraLinks = QStringLiteral("<a href=\"https://github.com/coaxel2/coop-link-gba\">Source</a> &bull; <a href=\"https://github.com/mgba-emu/mgba\">Based on mGBA</a>");
 		m_ui.extraLinks->setText(extraLinks);
 	}
 
 	{
 		QString patronsHeader = m_ui.patronsHeader->text();
-		patronsHeader.replace("{projectName}", QLatin1String(projectName));
+		patronsHeader.clear(); m_ui.patronsHeader->hide();
 		m_ui.patronsHeader->setText(patronsHeader);
 	}
 
 	{
 		QString patrons = m_ui.patrons->text();
-		patrons.replace("{patrons}", patronList.join(" • "));
+		Q_UNUSED(patronList); patrons.clear(); m_ui.patrons->hide();
 		m_ui.patrons->setText(patrons);
 	}
 

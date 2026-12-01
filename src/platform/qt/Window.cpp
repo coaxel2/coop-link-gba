@@ -353,7 +353,7 @@ QString Window::getFilters() const {
 
 	formats.removeDuplicates();
 	filters.prepend(tr("All ROMs (%1)").arg(formats.join(QChar(' '))));
-	filters.append(tr("%1 Video Logs (*.mvl)").arg(projectName));
+	filters.append(tr("%1 Video Logs (*.mvl)").arg(QStringLiteral("Coop Link GBA")));
 	return filters.join(";;");
 }
 
@@ -433,7 +433,7 @@ void Window::selectSave(bool temporary) {
 
 void Window::selectState(bool load) {
 	QStringList formats{"*.ss0", "*.ss1", "*.ss2", "*.ss3", "*.ss4", "*.ss5", "*.ss6", "*.ss7", "*.ss8", "*.ss9"};
-	QString filter = tr("mGBA save state files (%1)").arg(formats.join(QChar(' ')));
+	QString filter = tr("Coop Link GBA save state files (%1)").arg(formats.join(QChar(' ')));
 	if (load) {
 		QString filename = GBAApp::app()->getOpenFileName(this, tr("Select save state"), filter);
 		if (!filename.isEmpty()) {
@@ -1419,7 +1419,7 @@ void Window::setupMenu(QMenuBar* menubar) {
 
 	m_actions.addSeparator("file");
 
-	m_actions.addAction(tr("Report bug..."), "bugReport", openTView<ReportView>(), "file");
+	// Coop Link: no "Report bug..." entry (it leads to the original project's tracker)
 
 #ifndef Q_OS_MAC
 	m_actions.addSeparator("file");

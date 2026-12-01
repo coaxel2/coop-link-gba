@@ -5884,8 +5884,8 @@ Rozmiar pobierania: %3</translation>
     </message>
     <message>
         <location filename="../Window.cpp" line="430"/>
-        <source>mGBA save state files (%1)</source>
-        <translation>Pliki stanu gry mGBA (%1)</translation>
+        <source>Coop Link GBA save state files (%1)</source>
+        <translation>Pliki stanu gry Coop Link GBA (%1)</translation>
     </message>
     <message>
         <location filename="../Window.cpp" line="432"/>

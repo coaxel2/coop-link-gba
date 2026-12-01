@@ -23,12 +23,25 @@ constexpr uint32_t kGDungeon = 0x0203D580;        // Dungeon* (0 outside a dunge
 constexpr uint32_t kPreseedState = 0x0203D5D4;    // gDungeonRngPreseedState (u32)                     VU
 constexpr uint32_t kGroundX = 0x0201BC24;         // the hero in the base / village: pixel x (s32)     VU
 constexpr uint32_t kGroundY = 0x0201BC28;         // and y                                             VU
+// The ground map: u16 at the head of the structure that also holds the hero's position (x at +0x34).  VU: 0x3E in the
+// team base, 0xC0 at the end of Tiny Woods; the same values and layout as in Blue Rescue Team (DS).
+constexpr uint32_t kGroundMap = 0x0201BBF0;
 // Offsets in the Dungeon (pmd-red's layout, the same in the EU ROM).
 constexpr uint32_t kDunLocation = 0x1C570;        // u8 dungeon id, u8 floor                           VU
 constexpr uint32_t kDunPreseed = 0x644 + 0x38;    // unk644.prngPreseed23Bit (u32)                     VU
 constexpr uint32_t kDunSeed = 0x644 + 0x3C;       // unk644.unk3C, the floor's seed                    VU
 constexpr uint32_t kDunTeam = 0x1381C;            // Entity teamPokemonEntities[4], 0x74 each          VU
+constexpr uint32_t kDunWild = 0x139EC;            // Entity wildPokemonEntities[16]                    CODE
+constexpr uint32_t kDunTilePtrs = 0xE8C0;         // Tile* tilePointers[32][56]; Tile.monster at +0x10 CODE
 constexpr uint32_t kEntitySize = 0x74;
+// Entity: isVisible +0x20, spawnGenID +0x26 (the same order for everybody on the same plan).  EntityInfo: id +2,
+// isNotTeamMember +6, HP +0xE, exp +0x18 (pmd-red).
+constexpr uint32_t kEntVisible = 0x20, kEntGenId = 0x26, kInfoNotTeam = 6, kInfoHp = 0xE, kInfoExp = 0x18;
+// Experience waiting for the game's end of action pass (AddExpPoints at 0x08075E7C only adds to expGainedInTurn; the
+// pass, EnemyEvolution, then adds it to the total and runs LevelUp with its messages, stats and moves), and the
+// Dungeon byte (+0xD) that asks for it.
+constexpr uint32_t kInfoLevel = 9, kInfoExpPending = 0x1FC, kDunExpFlag = 0xD;
+constexpr int kMaxFoes = 16, kMaxDead = 48;
 // An Entity: type +0 (1: a Pokemon), pos +4 (s16 x, y), pixelPos +0xC (s32 x, y, << 8), info +0x70.
 // Its EntityInfo: isTeamLeader +7.
 constexpr size_t kMaxBlob = 0xF000;
@@ -55,13 +68,36 @@ struct Where {
 	uint8_t dungeonId = 0xFF, floor = 0;
 	int32_t x = 0, y = 0;     // pixels: in a dungeon the entity's (pixelPos >> 8), on the ground the hero's
 	uint32_t hostSeed = 0;
+	bool mate = false;        // the partner (dungeon only), same units
+	int32_t mx = 0, my = 0;
+};
+
+// An enemy on the floor: its spawn index, species, HP; for a fallen one, the experience it gave.
+struct Foe {
+	uint16_t gen = 0, species = 0;
+	int16_t hp = 0;
+	uint16_t exp = 0;
 };
 
 struct Friend {
 	bool present = false;
 	Where where;
-	Look look;
+	Look look, mateLook;
 	std::string name;
+	std::vector<Foe> foes, dead;
+};
+
+struct LocalFoe {
+	Foe f;
+	uint32_t ent = 0, info = 0;
+	int32_t x = 0, y = 0;
+	unsigned stillSince = 0;
+	bool gone = false;
+};
+struct Pending {
+	Foe f;
+	unsigned frame = 0;
+	bool hasExp = false;
 };
 
 struct Mod {
@@ -74,8 +110,15 @@ struct Mod {
 	Friend friends[8];
 	Where mine;
 	bool mineOk = false, free = false;
-	Look myLook;
+	Look myLook, myMateLook;
 	bool lookDirty = true, posDirty = false;
+	// Shared enemies (emulation thread writes, the network thread reads under lock).
+	int foeScene = -1;
+	std::vector<LocalFoe> foes;
+	std::vector<Foe> dead;
+	std::vector<Pending> pending;
+	uint32_t leaderInfo = 0, leaderExp = 0;
+	unsigned sharedKos = 0, sharedExp = 0, hpSyncs = 0;
 	std::chrono::steady_clock::time_point lastSent{};
 	uint32_t hostSeed = 0;          // ours if we are the host, else the host's (0: not heard yet)
 	// Emulation thread only.
@@ -124,7 +167,7 @@ void spriteSize(uint16_t a0, uint16_t a1, uint8_t& w, uint8_t& h) {
 
 // The OAM pieces that overlap the screen's column [x0, x1): the hero is always drawn in the middle
 // (the camera follows it), in the dungeon and on the ground.
-Look capture(mCore* core, int x0, int x1) {
+Look capture(mCore* core, int x0, int x1, int y0 = -999, int y1 = 999, int bank = -1, int ax = 120, int ay = 80) {
 	Look look;
 	GBA* g = gba(core);
 	const uint16_t* oam = g->video.oam.raw;
@@ -142,12 +185,14 @@ Look capture(mCore* core, int x0, int x1) {
 		if (left >= 240) left -= 512;
 		// Palette banks 0 (shadows) to 2 are the leader's; the partner and the others use the next ones (VU in a dungeon
 		// and on the ground): a partner walking into the column is not the hero.
-		if (!w || top >= 160 || top + h <= 0 || left + w <= x0 || left >= x1 || (a2 >> 12) >= 3) {
+		const int pal = a2 >> 12;
+		if (!w || top >= 160 || top + h <= 0 || left + w <= x0 || left >= x1 || top + h <= y0 || top >= y1 ||
+		    (bank < 0 ? pal >= 3 : pal != bank)) {
 			continue;
 		}
 		Piece p;
-		p.dx = left - 120;
-		p.dy = top - 80;
+		p.dx = left - ax;
+		p.dy = top - ay;
 		p.w = w;
 		p.h = h;
 		p.hflip = (a1 & 0x1000) != 0;
@@ -213,7 +258,23 @@ bool windowOpen(const uint32_t* pixels, unsigned width, unsigned height, unsigne
 			}
 		}
 	}
-	return n > 400;   // of 4800 sampled
+	if (n > 400) {    // of 4800 sampled
+		return true;
+	}
+	// The menus are see-through, in a frame of one bright colour (255, 115, 198) (VU, dungeon menu): a long straight
+	// run of it is a window border (the pink flowers of the grass are a few pixels wide).
+	for (unsigned y = 0; y < 160; ++y) {
+		int run = 0;
+		for (unsigned x = 0; x < 240; ++x) {
+			const uint32_t c = pixels[y * stride + x] & 0xFFFFFF;
+			const int r = c & 0xFF, g = (c >> 8) & 0xFF, b = (c >> 16) & 0xFF;
+			run = (std::abs(r - 255) < 8 && std::abs(g - 115) < 8 && std::abs(b - 198) < 8) ? run + 1 : 0;
+			if (run >= 32) {
+				return true;
+			}
+		}
+	}
+	return false;
 }
 
 // Reads the hero: false when neither a dungeon with a leader nor the ground can be read.
@@ -234,13 +295,27 @@ bool readMe(mCore* core, Where& w) {
 			w.floor = core->busRead8(core, d + kDunLocation + 1);
 			w.x = int32_t(core->busRead32(core, e + 0xC)) >> 8;
 			w.y = int32_t(core->busRead32(core, e + 0x10)) >> 8;
+			// The partner: the first other team member on the floor.
+			for (int k = 0; k < 4; ++k) {
+				const uint32_t pe = d + kDunTeam + k * kEntitySize;
+				const uint32_t pi = core->busRead32(core, pe + 0x70);
+				if (k == i || core->busRead32(core, pe) != 1 || !inEwram(pi) || core->busRead8(core, pi + kInfoNotTeam)) {
+					continue;
+				}
+				w.mate = true;
+				w.mx = int32_t(core->busRead32(core, pe + 0xC)) >> 8;
+				w.my = int32_t(core->busRead32(core, pe + 0x10)) >> 8;
+				break;
+			}
 			return true;
 		}
 		return false;
 	}
 	w.inDungeon = false;
-	w.dungeonId = 0xFF;   // the ground map is not read yet: see docs/pmd/rouge.md
-	w.floor = 0;
+	// On the ground, the map id travels in the dungeon id and floor bytes: friends are drawn on the same map only.
+	const uint16_t map = core->busRead16(core, kGroundMap);
+	w.dungeonId = uint8_t(map & 0xFF);
+	w.floor = uint8_t(map >> 8);
 	w.x = int32_t(core->busRead32(core, kGroundX));
 	w.y = int32_t(core->busRead32(core, kGroundY));
 	return true;
@@ -265,35 +340,251 @@ void imposeSeed(mCore* core, const Where& me, uint32_t seed) {
 	}
 }
 
-// ---- the wire: u8 version, u8 flags (1 dungeon, 2 look follows), u8 dungeon, u8 floor, s32 x, s32 y, u32 host seed,
-// u8 name length, the name, then the look: u8 pieces, each s16 dx, s16 dy, u8 w, u8 h, u8 flags (1 hflip, 2 vflip),
-// 16 colours, the tiles.
+// ---- Shared enemies.  On the same plan the first enemies are the same, with the same spawnGenID.  Each game keeps
+// its own turns; only the enemies' state travels: a K.O. anywhere takes the enemy off every floor (with the
+// experience the K.O. gave, for each team), a hit lowers its HP everywhere (the lowest wins).  Emulation thread.
+bool inDead(const Foe& f) {
+	for (const Foe& d : m.dead) {
+		if (d.gen == f.gen && d.species == f.species) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void addDead(const Foe& f) {
+	if (inDead(f)) {
+		return;
+	}
+	if (int(m.dead.size()) >= kMaxDead) {
+		m.dead.erase(m.dead.begin());
+	}
+	m.dead.push_back(f);
+	m.posDirty = true;
+}
+
+void followFoes(mCore* core, const Where& me) {
+	const uint32_t d = core->busRead32(core, kGDungeon);
+	std::lock_guard<std::mutex> g(m.lock);
+	if (!d || !me.inDungeon) {
+		m.foeScene = -1;
+		m.foes.clear();
+		m.dead.clear();
+		m.pending.clear();
+		m.leaderInfo = 0;
+		return;
+	}
+	const int scene = me.dungeonId | (me.floor << 8);
+	if (scene != m.foeScene) {
+		m.foeScene = scene;
+		m.foes.clear();
+		m.dead.clear();
+		m.pending.clear();
+	}
+	std::vector<LocalFoe> now;
+	for (int k = 0; k < kMaxFoes; ++k) {
+		const uint32_t e = d + kDunWild + k * kEntitySize;
+		const uint32_t info = core->busRead32(core, e + 0x70);
+		if (core->busRead32(core, e) != 1 || !inEwram(info) || !core->busRead8(core, info + kInfoNotTeam)) {
+			continue;
+		}
+		LocalFoe f;
+		f.f.gen = core->busRead16(core, e + kEntGenId);
+		f.f.species = core->busRead16(core, info + 2);
+		f.f.hp = int16_t(core->busRead16(core, info + kInfoHp));
+		f.ent = e;
+		f.info = info;
+		f.x = int32_t(core->busRead32(core, e + 0xC));
+		f.y = int32_t(core->busRead32(core, e + 0x10));
+		f.stillSince = m.frames;
+		for (const LocalFoe& o : m.foes) {
+			if (o.f.gen == f.f.gen && o.f.species == f.f.species) {
+				f.stillSince = (o.x == f.x && o.y == f.y && o.f.hp == f.f.hp) ? o.stillSince : m.frames;
+				break;
+			}
+		}
+		if (f.f.hp != 0) {
+			now.push_back(f);
+		}
+	}
+	for (const LocalFoe& o : m.foes) {
+		bool still = o.gone;
+		for (const LocalFoe& f : now) {
+			still = still || (f.f.gen == o.f.gen && f.f.species == o.f.species);
+		}
+		if (!still && !inDead(o.f)) {
+			Pending p;
+			p.f = o.f;
+			p.frame = m.frames;
+			m.pending.push_back(p);
+		}
+	}
+	if (now.size() != m.foes.size()) {
+		m.posDirty = true;
+	}
+	for (size_t i = 0; i < now.size() && i < m.foes.size(); ++i) {
+		if (now[i].f.hp != m.foes[i].f.hp) {
+			m.posDirty = true;
+		}
+	}
+	m.foes.swap(now);
+	// The experience our leader gets for a K.O. here (a moment after it) goes with it to the others.
+	uint32_t leaderInfo = 0;
+	for (int k = 0; k < 4; ++k) {
+		const uint32_t e = d + kDunTeam + k * kEntitySize;
+		const uint32_t info = core->busRead32(core, e + 0x70);
+		if (core->busRead32(core, e) == 1 && inEwram(info) && core->busRead8(core, info + 7)) {
+			leaderInfo = info;
+		}
+	}
+	// The game's K.O.s first land in the pending experience.
+	const uint32_t xp = leaderInfo ? core->busRead32(core, leaderInfo + kInfoExp) + core->busRead32(core, leaderInfo + kInfoExpPending) : 0;
+	if (leaderInfo && leaderInfo == m.leaderInfo && xp > m.leaderExp) {
+		for (Pending& p : m.pending) {
+			if (!p.hasExp) {
+				p.f.exp = uint16_t(std::min<uint32_t>(xp - m.leaderExp, 0xFFFF));
+				p.hasExp = true;
+				break;
+			}
+		}
+	}
+	m.leaderInfo = leaderInfo;
+	m.leaderExp = xp;
+	for (size_t i = 0; i < m.pending.size();) {
+		if (m.pending[i].hasExp || m.frames - m.pending[i].frame > 360) {
+			addDead(m.pending[i].f);
+			m.pending.erase(m.pending.begin() + i);
+		} else {
+			++i;
+		}
+	}
+}
+
+// Another player's K.O.: the enemy leaves our floor the way the game frees an entity (type 0, invisible, off its
+// tile), and our team gets the experience.  Only once the enemy has been still for a moment (not mid-move here).
+void applyFriendsFoes(mCore* core, const Where& me) {
+	const uint32_t d = core->busRead32(core, kGDungeon);
+	std::lock_guard<std::mutex> g(m.lock);
+	if (!d || !me.inDungeon || m.foeScene < 0) {
+		return;
+	}
+	for (const Friend& fr : m.friends) {
+		if (!fr.present || !fr.where.inDungeon || fr.where.dungeonId != me.dungeonId || fr.where.floor != me.floor) {
+			continue;
+		}
+		for (LocalFoe& f : m.foes) {
+			if (f.gone || m.frames - f.stillSince < 10) {
+				continue;
+			}
+			const Foe* gone = nullptr;
+			for (const Foe& x : fr.dead) {
+				if (x.gen == f.f.gen && x.species == f.f.species) {
+					gone = &x;
+				}
+			}
+			if (gone) {
+				const Foe x = *gone;
+				const int tx = int16_t(core->busRead16(core, f.ent + 4)), ty = int16_t(core->busRead16(core, f.ent + 6));
+				if (tx >= 0 && tx < 56 && ty >= 0 && ty < 32) {
+					const uint32_t tile = core->busRead32(core, d + kDunTilePtrs + (ty * 56 + tx) * 4);
+					if (inEwram(tile) && core->busRead32(core, tile + 0x10) == f.ent) {
+						core->busWrite32(core, tile + 0x10, 0);
+					}
+				}
+				core->busWrite16(core, f.info + kInfoHp, 0);
+				core->busWrite8(core, f.ent + kEntVisible, 0);
+				core->busWrite32(core, f.ent, 0);
+				for (int k = 0; k < 4 && x.exp; ++k) {
+					const uint32_t e = d + kDunTeam + k * kEntitySize;
+					const uint32_t info = core->busRead32(core, e + 0x70);
+					if (core->busRead32(core, e) != 1 || !inEwram(info) || core->busRead8(core, info + kInfoNotTeam) || core->busRead8(core, info + kInfoLevel) >= 100) {
+						continue;
+					}
+					// As AddExpPoints does: the game's next end of action pass adds it and plays the level up.
+					core->busWrite32(core, info + kInfoExpPending, core->busRead32(core, info + kInfoExpPending) + x.exp);
+					core->busWrite8(core, d + kDunExpFlag, 1);
+					if (info == m.leaderInfo) {
+						m.leaderExp += x.exp;   // not a K.O. of ours
+					}
+				}
+				f.gone = true;
+				addDead(x);
+				++m.sharedKos;
+				m.sharedExp += x.exp;
+				continue;
+			}
+			for (const Foe& o : fr.foes) {
+				if (o.gen == f.f.gen && o.species == f.f.species && o.hp > 0 && o.hp < f.f.hp) {
+					core->busWrite16(core, f.info + kInfoHp, uint16_t(o.hp));
+					f.f.hp = o.hp;
+					++m.hpSyncs;
+				}
+			}
+		}
+	}
+}
+
+// ---- the wire (version 2): u8 version, u8 flags (1 dungeon, 2 look follows, 4 partner's look follows, 8 partner
+// there), u8 dungeon, u8 floor, s32 x, s32 y, u32 host seed, s32 partner x, s32 partner y, u8 name length, the name,
+// the looks: u8 pieces, each s16 dx, s16 dy, u8 w, u8 h, u8 flags (1 hflip, 2 vflip), 16 colours, the tiles; then
+// u8 enemies alive, u8 fallen, (u16 gen, u16 species, s16 hp) each, (u16 gen, u16 species, u16 exp) each.
 void put(std::string& s, const void* p, size_t n) { s.append(static_cast<const char*>(p), n); }
 template <class T> void putv(std::string& s, T v) { put(s, &v, sizeof(v)); }
 
-std::string encode(const Where& w, const std::string& name, const Look* look) {
+void putLook(std::string& s, const Look& look) {
+	putv<uint8_t>(s, uint8_t(look.pieces.size()));
+	for (const Piece& p : look.pieces) {
+		putv<int16_t>(s, int16_t(p.dx));
+		putv<int16_t>(s, int16_t(p.dy));
+		putv<uint8_t>(s, p.w);
+		putv<uint8_t>(s, p.h);
+		putv<uint8_t>(s, uint8_t((p.hflip ? 1 : 0) | (p.vflip ? 2 : 0)));
+		put(s, p.palette, 32);
+		put(s, p.tiles.data(), p.tiles.size());
+	}
+}
+
+std::string encode(const Where& w, const std::string& name, const Look* look, const Look* mateLook, const std::vector<LocalFoe>& foes,
+                   const std::vector<Foe>& dead) {
 	std::string s;
-	putv<uint8_t>(s, 1);
-	putv<uint8_t>(s, uint8_t((w.inDungeon ? 1 : 0) | (look ? 2 : 0)));
+	putv<uint8_t>(s, 2);
+	putv<uint8_t>(s, uint8_t((w.inDungeon ? 1 : 0) | (look ? 2 : 0) | (mateLook ? 4 : 0) | (w.mate ? 8 : 0)));
 	putv<uint8_t>(s, w.dungeonId);
 	putv<uint8_t>(s, w.floor);
 	putv<int32_t>(s, w.x);
 	putv<int32_t>(s, w.y);
 	putv<uint32_t>(s, w.hostSeed);
+	putv<int32_t>(s, w.mx);
+	putv<int32_t>(s, w.my);
 	const size_t n = std::min<size_t>(name.size(), 15);
 	putv<uint8_t>(s, uint8_t(n));
 	put(s, name.data(), n);
 	if (look) {
-		putv<uint8_t>(s, uint8_t(look->pieces.size()));
-		for (const Piece& p : look->pieces) {
-			putv<int16_t>(s, int16_t(p.dx));
-			putv<int16_t>(s, int16_t(p.dy));
-			putv<uint8_t>(s, p.w);
-			putv<uint8_t>(s, p.h);
-			putv<uint8_t>(s, uint8_t((p.hflip ? 1 : 0) | (p.vflip ? 2 : 0)));
-			put(s, p.palette, 32);
-			put(s, p.tiles.data(), p.tiles.size());
+		putLook(s, *look);
+	}
+	if (mateLook) {
+		putLook(s, *mateLook);
+	}
+	uint8_t alive = 0;
+	for (const LocalFoe& f : foes) {
+		alive += (!f.gone && alive < kMaxFoes) ? 1 : 0;
+	}
+	putv<uint8_t>(s, alive);
+	putv<uint8_t>(s, uint8_t(std::min<size_t>(dead.size(), kMaxDead)));
+	uint8_t put1 = 0;
+	for (const LocalFoe& f : foes) {
+		if (f.gone || put1 >= alive) {
+			continue;
 		}
+		putv<uint16_t>(s, f.f.gen);
+		putv<uint16_t>(s, f.f.species);
+		putv<int16_t>(s, f.f.hp);
+		++put1;
+	}
+	for (size_t i = 0; i < dead.size() && i < size_t(kMaxDead); ++i) {
+		putv<uint16_t>(s, dead[i].gen);
+		putv<uint16_t>(s, dead[i].species);
+		putv<uint16_t>(s, dead[i].exp);
 	}
 	return s;
 }
@@ -371,46 +662,76 @@ void left(int seat) {
 	m.friends[seat] = Friend();
 }
 
+bool getLook(Reader& r, Look& look) {
+	const uint8_t pieces = std::min<uint8_t>(r.get<uint8_t>(), 8);
+	for (int i = 0; i < pieces && !r.bad; ++i) {
+		Piece p;
+		p.dx = r.get<int16_t>();
+		p.dy = r.get<int16_t>();
+		p.w = r.get<uint8_t>();
+		p.h = r.get<uint8_t>();
+		const uint8_t f = r.get<uint8_t>();
+		p.hflip = (f & 1) != 0;
+		p.vflip = (f & 2) != 0;
+		r.bytes(p.palette, 32);
+		if (p.w > 64 || p.h > 64 || (p.w % 8) || (p.h % 8)) {
+			r.bad = true;
+			break;
+		}
+		p.tiles.resize(size_t(p.w) * p.h / 2);
+		r.bytes(p.tiles.data(), p.tiles.size());
+		look.pieces.push_back(std::move(p));
+	}
+	return !r.bad;
+}
+
 void receive(int seat, const std::string& data) {
 	if (seat < 0 || seat >= 8) {
 		return;
 	}
 	Reader r{ data };
-	if (r.get<uint8_t>() != 1) {
+	if (r.get<uint8_t>() != 2) {
 		return;
 	}
 	const uint8_t flags = r.get<uint8_t>();
 	Where w;
 	w.inDungeon = (flags & 1) != 0;
+	w.mate = (flags & 8) != 0;
 	w.dungeonId = r.get<uint8_t>();
 	w.floor = r.get<uint8_t>();
 	w.x = r.get<int32_t>();
 	w.y = r.get<int32_t>();
 	w.hostSeed = r.get<uint32_t>();
+	w.mx = r.get<int32_t>();
+	w.my = r.get<int32_t>();
 	const uint8_t n = std::min<uint8_t>(r.get<uint8_t>(), 15);
 	std::string name(n, ' ');
 	r.bytes(&name[0], n);
-	Look look;
-	if (flags & 2) {
-		const uint8_t pieces = std::min<uint8_t>(r.get<uint8_t>(), 8);
-		for (int i = 0; i < pieces && !r.bad; ++i) {
-			Piece p;
-			p.dx = r.get<int16_t>();
-			p.dy = r.get<int16_t>();
-			p.w = r.get<uint8_t>();
-			p.h = r.get<uint8_t>();
-			const uint8_t f = r.get<uint8_t>();
-			p.hflip = (f & 1) != 0;
-			p.vflip = (f & 2) != 0;
-			r.bytes(p.palette, 32);
-			if (p.w > 64 || p.h > 64 || (p.w % 8) || (p.h % 8)) {
-				r.bad = true;
-				break;
-			}
-			p.tiles.resize(size_t(p.w) * p.h / 2);
-			r.bytes(p.tiles.data(), p.tiles.size());
-			look.pieces.push_back(std::move(p));
-		}
+	Look look, mateLook;
+	if ((flags & 2) && !getLook(r, look)) {
+		return;
+	}
+	if ((flags & 4) && !getLook(r, mateLook)) {
+		return;
+	}
+	const uint8_t alive = r.get<uint8_t>(), fallen = r.get<uint8_t>();
+	if (alive > kMaxFoes || fallen > kMaxDead) {
+		return;
+	}
+	std::vector<Foe> foes, dead;
+	for (int i = 0; i < alive; ++i) {
+		Foe f;
+		f.gen = r.get<uint16_t>();
+		f.species = r.get<uint16_t>();
+		f.hp = r.get<int16_t>();
+		foes.push_back(f);
+	}
+	for (int i = 0; i < fallen; ++i) {
+		Foe f;
+		f.gen = r.get<uint16_t>();
+		f.species = r.get<uint16_t>();
+		f.exp = r.get<uint16_t>();
+		dead.push_back(f);
 	}
 	if (r.bad) {
 		return;
@@ -423,6 +744,11 @@ void receive(int seat, const std::string& data) {
 	if (flags & 2) {
 		f.look = std::move(look);
 	}
+	if (flags & 4) {
+		f.mateLook = std::move(mateLook);
+	}
+	f.foes.swap(foes);
+	f.dead.swap(dead);
 	if (seat == 0 && !m.host && w.hostSeed) {
 		m.hostSeed = w.hostSeed;   // the host's seed
 	}
@@ -434,15 +760,22 @@ bool outgoing(std::string& blob) {
 		return false;
 	}
 	const auto now = std::chrono::steady_clock::now();
+	// 30 messages a second at most: the network thread asks every few milliseconds and the hero's look changes with
+	// each step of its animation: without this limit the lab measured over 100 000 messages in a minute, and a friend
+	// whose data stayed stale.
+	if (now - m.lastSent < std::chrono::milliseconds(33)) {
+		return false;
+	}
 	if (!m.posDirty && !m.lookDirty && now - m.lastSent < std::chrono::seconds(1)) {
 		return false;
 	}
 	Where w = m.mine;
 	w.hostSeed = m.host ? m.hostSeed : 0;
 	const bool withLook = m.lookDirty && !m.myLook.pieces.empty();
-	blob = encode(w, m.name, withLook ? &m.myLook : nullptr);
+	const bool withMate = m.lookDirty && w.mate && !m.myMateLook.pieces.empty();
+	blob = encode(w, m.name, withLook ? &m.myLook : nullptr, withMate ? &m.myMateLook : nullptr, m.foes, m.dead);
 	if (blob.size() > kMaxBlob) {
-		blob = encode(w, m.name, nullptr);
+		blob = encode(w, m.name, nullptr, nullptr, m.foes, m.dead);
 	}
 	m.posDirty = false;
 	if (withLook) {
@@ -487,13 +820,20 @@ void frame(mCore* core, uint32_t* pixels, unsigned width, unsigned height, unsig
 		return;
 	}
 	imposeSeed(core, me, seed);
+	followFoes(core, me);
+	applyFriendsFoes(core, me);
 	const bool shown = windowOpen(pixels, width, height, stride);
 	// The hero's look: the pieces drawn in the screen's middle column, taken again every few frames (the walk
 	// animation changes the tiles), sent when it differs.
-	Look now;
+	Look now, mateNow;
 	const bool recapture = ++m.frames % 4 == 0;
 	if (recapture) {
 		now = capture(core, 112, 132);
+		if (me.mate) {
+			// The partner is drawn with palette bank 3, where its pixels are relative to the hero (VU).
+			const int sx = 120 + me.mx - me.x, sy = 80 + me.my - me.y;
+			mateNow = capture(core, sx - 8, sx + 8, sy - 24, sy + 8, 3, sx, sy);
+		}
 	}
 	{
 		std::lock_guard<std::mutex> g(m.lock);
@@ -506,6 +846,10 @@ void frame(mCore* core, uint32_t* pixels, unsigned width, unsigned height, unsig
 		m.mine = me;
 		if (recapture && !shown && !now.pieces.empty() && !(now == m.myLook)) {
 			m.myLook = std::move(now);
+			m.lookDirty = true;
+		}
+		if (recapture && !shown && !mateNow.pieces.empty() && !(mateNow == m.myMateLook)) {
+			m.myMateLook = std::move(mateNow);
 			m.lookDirty = true;
 		}
 	}
@@ -525,6 +869,9 @@ void frame(mCore* core, uint32_t* pixels, unsigned width, unsigned height, unsig
 			continue;
 		}
 		const int dx = f.where.x - me.x, dy = f.where.y - me.y;
+		if (f.where.mate && f.where.inDungeon) {
+			drawLook(f.mateLook, 120 + f.where.mx - me.x, 80 + f.where.my - me.y, pixels, width, height, stride);
+		}
 		drawLook(f.look, 120 + dx, 80 + dy, pixels, width, height, stride);
 		if (drawText && !f.name.empty()) {
 			drawText(120 + dx - int(f.name.size()) * 3, 80 + dy - 28, f.name);
@@ -548,11 +895,26 @@ bool lab(mCore* core, const std::string& op, std::istringstream& args, std::vect
 			free = m.free;
 			hs = m.hostSeed;
 		}
-		char buf[260];
+		char buf[400];
 		snprintf(buf, sizeof(buf),
-		         "pmd red=%d ok=%d dun=%d id=%d floor=%d xy=%d,%d free=%d friends=%d host=%d hostseed=%x applied=%d preseed=%x dseed=%x", isRed(core),
+		         "pmd red=%d ok=%d dun=%d id=%d floor=%d xy=%d,%d free=%d friends=%d host=%d hostseed=%x applied=%d preseed=%x dseed=%x mate=%d,%d,%d foes=%d dead=%d kos=%u xp=%u hpsync=%u", isRed(core),
 		         ok, w.inDungeon, w.dungeonId, w.floor, w.x, w.y, free, friends, int(m.host), hs, m.seedApplied, core->busRead32(core, kPreseedState),
-		         d ? core->busRead32(core, d + kDunSeed) : 0);
+		         d ? core->busRead32(core, d + kDunSeed) : 0, w.mate, w.mx, w.my, int(m.foes.size()), int(m.dead.size()), m.sharedKos,
+		         m.sharedExp, m.hpSyncs);
+		out.push_back(buf);
+		std::lock_guard<std::mutex> g(m.lock);
+		for (int i = 0; i < 8; ++i) {
+			const Friend& f = m.friends[i];
+			if (!f.present) {
+				continue;
+			}
+			snprintf(buf, sizeof(buf), "ami %d %s dun=%d id=%d floor=%d xy=%d,%d look=%d mate=%d,%d,%d matelook=%d foes=%d dead=%d", i, f.name.c_str(),
+			         f.where.inDungeon, f.where.dungeonId, f.where.floor, f.where.x, f.where.y, int(f.look.pieces.size()), f.where.mate, f.where.mx,
+			         f.where.my, int(f.mateLook.pieces.size()), int(f.foes.size()), int(f.dead.size()));
+			out.push_back(buf);
+		}
+		snprintf(buf, sizeof(buf), "moi look=%d matelook=%d mine=%d,%d,%d ok=%d", int(m.myLook.pieces.size()),
+		         int(m.myMateLook.pieces.size()), m.mine.inDungeon, m.mine.x, m.mine.y, int(m.mineOk));
 		out.push_back(buf);
 	} else if (op == "pmdseed") {
 		uint32_t s = 0;

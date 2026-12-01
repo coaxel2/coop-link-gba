@@ -10,13 +10,13 @@ BEGIN
     BEGIN
         BLOCK "040904E4"
         BEGIN
-            VALUE "CompanyName",        "endrift"
-            VALUE "FileDescription",    "${PROJECT_NAME} Game Boy Advance emulator"
+            VALUE "CompanyName",        "Coop Link"
+            VALUE "FileDescription",    "Coop Link GBA (based on mGBA)"
             VALUE "FileVersion",        "${LIB_VERSION_STRING}.0"
             VALUE "InternalName",       "${BINARY_NAME}"
             VALUE "LegalCopyright",     "(c) 2013 - 2021 Jeffrey Pfau"
             VALUE "OriginalFilename",   "${BINARY_NAME}"
-            VALUE "ProductName",        "${PROJECT_NAME}"
+            VALUE "ProductName",        "Coop Link GBA"
             VALUE "ProductVersion",     "${BINARY_NAME}"
         END
     END

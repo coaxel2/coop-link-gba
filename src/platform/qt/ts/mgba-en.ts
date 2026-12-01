@@ -5874,7 +5874,7 @@ Download size: %3</source>
     </message>
     <message>
         <location filename="../Window.cpp" line="430"/>
-        <source>mGBA save state files (%1)</source>
+        <source>Coop Link GBA save state files (%1)</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
