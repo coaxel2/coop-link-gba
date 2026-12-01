@@ -26,6 +26,17 @@ constexpr uint32_t kGroundY = 0x0201BC28;         // and y                      
 // The ground map: u16 at the head of the structure that also holds the hero's position (x at +0x34).  VU: 0x3E in the
 // team base, 0xC0 at the end of Tiny Woods; the same values and layout as in Blue Rescue Team (DS).
 constexpr uint32_t kGroundMap = 0x0201BBF0;
+// The ground's actors (gGroundLives, pmd-red ground_lives.c): a pointer in IWRAM to 0x18 entries of 0x1F0 bytes.  VU in the
+// lab (base, courtyard, Pokemon Square): id s16 +0 (0 = the hero), kind s16 +2 (-1 = free slot; 1..3 the hero, 6..9 the
+// partner that follows him), species s16 +8, hitbox corners (s32 << 8) +0x144 / +0x14C, updated every step.
+constexpr uint32_t kGroundLives = 0x03001B84;
+constexpr uint32_t kLiveSize = 0x1F0;
+constexpr uint32_t kLiveId = 0, kLiveKind = 2, kLiveSpecies = 8, kLiveBox0 = 0x144, kLiveBox1 = 0x14C;
+constexpr int kLiveCount = 0x18;
+// The camera: kGroundX/Y is the scroll of the map (the hero is drawn at world - scroll = (122, 92) when the camera follows
+// him; in a small map such as the Pokemon Square the scroll is clamped and the hero walks across the screen, VU), and the
+// anchor of a look (the point its pieces are relative to) is the hitbox centre minus (2, 12).
+constexpr int kAnchorDx = -2, kAnchorDy = -12;
 // Offsets in the Dungeon (pmd-red's layout, the same in the EU ROM).
 constexpr uint32_t kDunLocation = 0x1C570;        // u8 dungeon id, u8 floor                           VU
 constexpr uint32_t kDunPreseed = 0x644 + 0x38;    // unk644.prngPreseed23Bit (u32)                     VU
@@ -66,9 +77,10 @@ struct Look {
 struct Where {
 	bool inDungeon = false;
 	uint8_t dungeonId = 0xFF, floor = 0;
-	int32_t x = 0, y = 0;     // pixels: in a dungeon the entity's (pixelPos >> 8), on the ground the hero's
+	int32_t x = 0, y = 0;     // pixels: in a dungeon the entity's (pixelPos >> 8), on the ground the hero's hitbox centre in the map
+	int32_t cx = 0, cy = 0;   // ground only, local: the map scroll (not sent)
 	uint32_t hostSeed = 0;
-	bool mate = false;        // the partner (dungeon only), same units
+	bool mate = false;        // the partner (dungeon, or on the ground when he follows the hero), same units
 	int32_t mx = 0, my = 0;
 };
 
@@ -277,6 +289,15 @@ bool windowOpen(const uint32_t* pixels, unsigned width, unsigned height, unsigne
 	return false;
 }
 
+// The centre of an actor's hitbox on the ground map, in pixels.
+bool liveCentre(mCore* core, uint32_t a, int32_t& x, int32_t& y) {
+	const int32_t x0 = int32_t(core->busRead32(core, a + kLiveBox0)), y0 = int32_t(core->busRead32(core, a + kLiveBox0 + 4));
+	const int32_t x1 = int32_t(core->busRead32(core, a + kLiveBox1)), y1 = int32_t(core->busRead32(core, a + kLiveBox1 + 4));
+	x = int32_t((int64_t(x0) + x1) >> 9);
+	y = int32_t((int64_t(y0) + y1) >> 9);
+	return x > -4096 && x < 4096 && y > -4096 && y < 4096 && x1 >= x0 && y1 >= y0;
+}
+
 // Reads the hero: false when neither a dungeon with a leader nor the ground can be read.
 bool readMe(mCore* core, Where& w) {
 	const uint32_t d = core->busRead32(core, kGDungeon);
@@ -316,8 +337,32 @@ bool readMe(mCore* core, Where& w) {
 	const uint16_t map = core->busRead16(core, kGroundMap);
 	w.dungeonId = uint8_t(map & 0xFF);
 	w.floor = uint8_t(map >> 8);
-	w.x = int32_t(core->busRead32(core, kGroundX));
-	w.y = int32_t(core->busRead32(core, kGroundY));
+	w.cx = int32_t(core->busRead32(core, kGroundX));
+	w.cy = int32_t(core->busRead32(core, kGroundY));
+	w.x = w.cx + 122;   // if the actors cannot be read: the hero is in the middle
+	w.y = w.cy + 92;
+	const uint32_t lives = core->busRead32(core, kGroundLives);
+	if (inEwram(lives) && inEwram(lives + kLiveSize * kLiveCount)) {
+		int32_t hx, hy;
+		const uint32_t hero = lives;   // array[0]
+		if (liveCentre(core, hero, hx, hy) && core->busRead16(core, hero + kLiveId) == 0) {
+			w.x = hx;
+			w.y = hy;
+			// The partner who follows the hero: array[1] or [2], a "partner" kind.
+			for (int k = 1; k <= 2; ++k) {
+				const uint32_t a = lives + kLiveSize * k;
+				const int16_t kind = int16_t(core->busRead16(core, a + kLiveKind));
+				int32_t px, py;
+				if (kind >= 6 && kind <= 9 && int16_t(core->busRead16(core, a + kLiveId)) == k && core->busRead16(core, a + kLiveSpecies) &&
+				    liveCentre(core, a, px, py)) {
+					w.mate = true;
+					w.mx = px;
+					w.my = py;
+					break;
+				}
+			}
+		}
+	}
 	return true;
 }
 
@@ -828,11 +873,22 @@ void frame(mCore* core, uint32_t* pixels, unsigned width, unsigned height, unsig
 	Look now, mateNow;
 	const bool recapture = ++m.frames % 4 == 0;
 	if (recapture) {
-		now = capture(core, 112, 132);
-		if (me.mate) {
-			// The partner is drawn with palette bank 3, where its pixels are relative to the hero (VU).
-			const int sx = 120 + me.mx - me.x, sy = 80 + me.my - me.y;
-			mateNow = capture(core, sx - 8, sx + 8, sy - 24, sy + 8, 3, sx, sy);
+		if (me.inDungeon) {
+			now = capture(core, 112, 132);
+			if (me.mate) {
+				// The partner is drawn with palette bank 3, where its pixels are relative to the hero (VU).
+				const int sx = 120 + me.mx - me.x, sy = 80 + me.my - me.y;
+				mateNow = capture(core, sx - 8, sx + 8, sy - 24, sy + 8, 3, sx, sy);
+			}
+		} else {
+			// On the ground the camera does not always follow the hero (small maps): look for him and for the partner
+			// where the actors' positions put them on the screen.
+			const int hx = me.x - me.cx + kAnchorDx, hy = me.y - me.cy + kAnchorDy;
+			now = capture(core, hx - 8, hx + 12, hy - 28, hy + 20, -1, hx, hy);
+			if (me.mate) {
+				const int sx = me.mx - me.cx + kAnchorDx, sy = me.my - me.cy + kAnchorDy;
+				mateNow = capture(core, sx - 10, sx + 12, sy - 28, sy + 20, 3, sx, sy);
+			}
 		}
 	}
 	{
@@ -868,13 +924,26 @@ void frame(mCore* core, uint32_t* pixels, unsigned width, unsigned height, unsig
 		if (!f.present || f.where.inDungeon != me.inDungeon || f.where.dungeonId != me.dungeonId || f.where.floor != me.floor) {
 			continue;
 		}
-		const int dx = f.where.x - me.x, dy = f.where.y - me.y;
-		if (f.where.mate && f.where.inDungeon) {
-			drawLook(f.mateLook, 120 + f.where.mx - me.x, 80 + f.where.my - me.y, pixels, width, height, stride);
+		// The friend's anchor on my screen: in a dungeon my camera is on my hero (120, 80); on the ground it is the map
+		// scroll, which does not always follow the hero.
+		int ax, ay, mx, my;
+		if (me.inDungeon) {
+			ax = 120 + f.where.x - me.x;
+			ay = 80 + f.where.y - me.y;
+			mx = 120 + f.where.mx - me.x;
+			my = 80 + f.where.my - me.y;
+		} else {
+			ax = f.where.x - me.cx + kAnchorDx;
+			ay = f.where.y - me.cy + kAnchorDy;
+			mx = f.where.mx - me.cx + kAnchorDx;
+			my = f.where.my - me.cy + kAnchorDy;
 		}
-		drawLook(f.look, 120 + dx, 80 + dy, pixels, width, height, stride);
+		if (f.where.mate) {
+			drawLook(f.mateLook, mx, my, pixels, width, height, stride);
+		}
+		drawLook(f.look, ax, ay, pixels, width, height, stride);
 		if (drawText && !f.name.empty()) {
-			drawText(120 + dx - int(f.name.size()) * 3, 80 + dy - 28, f.name);
+			drawText(ax - int(f.name.size()) * 3, ay - 28, f.name);
 		}
 	}
 }
@@ -913,8 +982,8 @@ bool lab(mCore* core, const std::string& op, std::istringstream& args, std::vect
 			         f.where.my, int(f.mateLook.pieces.size()), int(f.foes.size()), int(f.dead.size()));
 			out.push_back(buf);
 		}
-		snprintf(buf, sizeof(buf), "moi look=%d matelook=%d mine=%d,%d,%d ok=%d", int(m.myLook.pieces.size()),
-		         int(m.myMateLook.pieces.size()), m.mine.inDungeon, m.mine.x, m.mine.y, int(m.mineOk));
+		snprintf(buf, sizeof(buf), "moi look=%d matelook=%d mine=%d,%d,%d ok=%d cam=%d,%d", int(m.myLook.pieces.size()),
+		         int(m.myMateLook.pieces.size()), m.mine.inDungeon, m.mine.x, m.mine.y, int(m.mineOk), m.mine.cx, m.mine.cy);
 		out.push_back(buf);
 	} else if (op == "pmdseed") {
 		uint32_t s = 0;
