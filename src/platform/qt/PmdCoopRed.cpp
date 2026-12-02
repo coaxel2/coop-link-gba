@@ -20,6 +20,7 @@ namespace {
 
 // Addresses of the European ROM (B24P), EWRAM.  VU = read in the lab.
 constexpr uint32_t kGDungeon = 0x0203D580;        // Dungeon* (0 outside a dungeon)                    VU
+constexpr uint32_t kGroundRng = 0x0203D13C;       // ground generator state (u32), LCG 0x5D588B65 + 1  VU
 constexpr uint32_t kPreseedState = 0x0203D5D4;    // gDungeonRngPreseedState (u32)                     VU
 constexpr uint32_t kGroundX = 0x0201BC24;         // the hero in the base / village: pixel x (s32)     VU
 constexpr uint32_t kGroundY = 0x0201BC28;         // and y                                             VU
@@ -33,6 +34,7 @@ constexpr uint32_t kGroundLives = 0x03001B84;
 constexpr uint32_t kLiveSize = 0x1F0;
 constexpr uint32_t kLiveId = 0, kLiveKind = 2, kLiveSpecies = 8, kLiveBox0 = 0x144, kLiveBox1 = 0x14C;
 constexpr int kLiveCount = 0x18;
+constexpr int kLiveScriptedMate = 34;   // kind of the scripted partner NPC of the base's courtyard (VU)
 // The camera: kGroundX/Y is the scroll of the map (the hero is drawn at world - scroll = (122, 92) when the camera follows
 // him; in a small map such as the Pokemon Square the scroll is clamped and the hero walks across the screen, VU), and the
 // anchor of a look (the point its pieces are relative to) is the hitbox centre minus (2, 12).
@@ -68,6 +70,7 @@ struct Piece {
 		       !memcmp(palette, o.palette, sizeof(palette));
 	}
 };
+bool gShadowFilter = true;   // lab: pmdshadow 0|1
 struct Look {
 	std::vector<Piece> pieces;
 	bool operator==(const Look& o) const { return pieces == o.pieces; }
@@ -225,6 +228,36 @@ Look capture(mCore* core, int x0, int x1, int y0 = -999, int y1 = 999, int bank 
 	return look;
 }
 
+// In a dungeon the hero's column also catches the partner (body and shadow) when it walks past. The hero is drawn at the screen's
+// middle: keep the body pieces centred within 8 pixels of it, and the flat pieces (shadows, 8 pixels high or less) centred under
+// one of those bodies. Measured (VU): hero 16x32 at -8 or 32x32 at -11, partner 32x32 at -27 with its shadow at -15.
+void keepOwnShadow(Look& look) {
+	if (!gShadowFilter) {
+		return;
+	}
+	std::vector<int> centres;
+	for (const Piece& p : look.pieces) {
+		if (p.h > 8 && std::abs(p.dx + p.w / 2) <= 8) {
+			centres.push_back(p.dx + p.w / 2);
+		}
+	}
+	if (centres.empty()) {
+		return;
+	}
+	std::vector<Piece> keep;
+	for (Piece& p : look.pieces) {
+		const int c = p.dx + p.w / 2;
+		bool ok = false;
+		for (int bc : centres) {
+			ok = ok || std::abs(c - bc) <= (p.h > 8 ? 0 : 5);
+		}
+		if (ok) {
+			keep.push_back(std::move(p));
+		}
+	}
+	look.pieces = std::move(keep);
+}
+
 uint32_t rgb32(uint16_t c) {
 	const uint32_t r = (c & 31) * 255 / 31, gg = ((c >> 5) & 31) * 255 / 31, b = ((c >> 10) & 31) * 255 / 31;
 	return 0xFF000000u | (b << 16) | (gg << 8) | r;
@@ -359,6 +392,18 @@ bool readMe(mCore* core, Where& w) {
 					w.mx = px;
 					w.my = py;
 					break;
+				}
+			}
+			// Courtyard of the base (day 2): the partner is a scripted NPC (kind 34 in slot 3, VU), not slot 1 or 2.
+			for (int k = 3; k < kLiveCount && !w.mate; ++k) {
+				const uint32_t a = lives + kLiveSize * k;
+				int32_t px, py;
+				if (int16_t(core->busRead16(core, a + kLiveKind)) == kLiveScriptedMate && int16_t(core->busRead16(core, a + kLiveId)) == k &&
+				    core->busRead16(core, a + kLiveSpecies) && core->busRead16(core, a + kLiveSpecies) != core->busRead16(core, hero + kLiveSpecies) &&
+				    liveCentre(core, a, px, py)) {
+					w.mate = true;
+					w.mx = px;
+					w.my = py;
 				}
 			}
 		}
@@ -837,14 +882,21 @@ void frame(mCore* core, uint32_t* pixels, unsigned width, unsigned height, unsig
 	Where me;
 	const bool ok = readMe(core, me);
 	// The host's seed changes when its run ends: the next run is another set of floors.
-	if (ok) {
+	{
 		std::lock_guard<std::mutex> g(m.lock);
-		if (m.host && m.wasInDungeon && !me.inDungeon) {
+		// The host draws a new seed once nobody (neither itself nor a friend) is in a dungeon any more: every new entry is
+		// another set of floors, the same for those who enter while somebody is inside (a joiner who goes in first keeps the
+		// seed the host announced; the host takes it on entering).
+		bool anyIn = ok && me.inDungeon;
+		for (const Friend& f : m.friends) {
+			anyIn = anyIn || (f.present && f.where.inDungeon);
+		}
+		if (m.host && m.wasInDungeon && !anyIn) {
 			m.hostSeed = newSeed();
 			m.posDirty = true;
 		}
+		m.wasInDungeon = anyIn;
 	}
-	m.wasInDungeon = ok && me.inDungeon;
 	uint32_t seed = 0;
 	bool anyFriend = false;
 	{
@@ -858,6 +910,12 @@ void frame(mCore* core, uint32_t* pixels, unsigned width, unsigned height, unsig
 			// The host imposes its seed once somebody is there; a joiner, the host's once it has heard it.
 			seed = (m.host ? anyFriend : m.friends[0].present) ? m.hostSeed : 0;
 		}
+	}
+	if (seed && !core->busRead32(core, kGDungeon)) {
+		// The game draws the run's seed (Dungeon+0x67C) from its ground generator (LCG x * 0x5D588B65 + 1, VU: 6 draws a frame) when it creates
+		// the Dungeon, and generates the first floor in the same few frames. Holding the generator at a value drawn from the host's seed,
+		// every frame including those of the transition, makes the first floor the same everywhere and new for each new host seed.
+		core->busWrite32(core, kGroundRng, floorSeed(seed, 0xD5) | 1);
 	}
 	if (!ok) {
 		std::lock_guard<std::mutex> g(m.lock);
@@ -875,6 +933,7 @@ void frame(mCore* core, uint32_t* pixels, unsigned width, unsigned height, unsig
 	if (recapture) {
 		if (me.inDungeon) {
 			now = capture(core, 112, 132);
+			keepOwnShadow(now);
 			if (me.mate) {
 				// The partner is drawn with palette bank 3, where its pixels are relative to the hero (VU).
 				const int sx = 120 + me.mx - me.x, sy = 80 + me.my - me.y;
@@ -982,9 +1041,14 @@ bool lab(mCore* core, const std::string& op, std::istringstream& args, std::vect
 			         f.where.my, int(f.mateLook.pieces.size()), int(f.foes.size()), int(f.dead.size()));
 			out.push_back(buf);
 		}
-		snprintf(buf, sizeof(buf), "moi look=%d matelook=%d mine=%d,%d,%d ok=%d cam=%d,%d", int(m.myLook.pieces.size()),
-		         int(m.myMateLook.pieces.size()), m.mine.inDungeon, m.mine.x, m.mine.y, int(m.mineOk), m.mine.cx, m.mine.cy);
+		snprintf(buf, sizeof(buf), "moi look=%d matelook=%d mine=%d,%d,%d ok=%d cam=%d,%d any=%d host=%d", int(m.myLook.pieces.size()),
+		         int(m.myMateLook.pieces.size()), m.mine.inDungeon, m.mine.x, m.mine.y, int(m.mineOk), m.mine.cx, m.mine.cy, int(m.wasInDungeon), int(m.host));
 		out.push_back(buf);
+		std::string pcs = "moipieces";
+		for (const Piece& p : m.myLook.pieces) {
+			pcs += " " + std::to_string(p.w) + "x" + std::to_string(p.h) + "@" + std::to_string(p.dx) + "," + std::to_string(p.dy);
+		}
+		out.push_back(pcs);
 	} else if (op == "pmdseed") {
 		uint32_t s = 0;
 		args >> std::hex >> s;
@@ -994,6 +1058,11 @@ bool lab(mCore* core, const std::string& op, std::istringstream& args, std::vect
 		m.lastDungeon = 0;   // the lab loads states: forget the run seen
 		m.seedApplied = 0;
 		out.push_back("pmdseed");
+	} else if (op == "pmdshadow") {
+		int v = 1;
+		args >> v;
+		gShadowFilter = v != 0;
+		out.push_back(std::string("pmdshadow ") + (gShadowFilter ? "1" : "0"));
 	} else if (op == "pmdcapture") {
 		int x0 = 112, x1 = 132;
 		args >> x0 >> x1;

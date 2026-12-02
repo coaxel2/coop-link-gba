@@ -2,6 +2,7 @@
 #include "GbaCoop.h"
 #include "CoopBlackjack.h"
 #include "CoopLook.h"
+#include "CoopRescue.h"
 #include "CoopRoulette.h"
 #include "CoopNuzlocke.h"
 #include "CoopTrade.h"
@@ -453,6 +454,7 @@ enum : uint8_t {
 	kTrade = 7,     // the menu between two players: a CoopTrade message (it says whom it is for)
 	kMail = 8,      // a joiner to the host: the code of its mailbox room (see mailboxThread), not relayed
 	kPmd = 9,       // Pokemon Mystery Dungeon Red Rescue Team: PmdRed's message (where, look, host's seed)
+	kRescue = 10,   // the host to a new joiner: "first code:secret", the key of the fallback channel (CoopRescue.h)
 };
 
 #ifdef _WIN32
@@ -537,6 +539,10 @@ struct Coop {
 	// host back with a new code drops it in every mailbox it knows, and the joiners join it.
 	std::string mailCode;                  // a joiner: its mailbox's code, once the relay gave it
 	std::vector<std::string> mailCodes;    // the host: the joiners' mailboxes
+	// The fallback channel when host and joiners lose the relay together (no mailbox survives): the host
+	// drops its new code on the project's server under "first code:secret"; a joiner that cannot find the
+	// room asks there every few seconds.
+	std::string rescueOrigin, rescueSecret;
 	std::vector<uint8_t> soulOut;          // Soul Link: to send, then what came in (seat, message)
 	bool soulDirty = false;
 	std::deque<std::pair<int, std::vector<uint8_t>>> soulIn;
@@ -581,6 +587,16 @@ Socket dial() {
 	a.sin_family = AF_INET;
 	a.sin_port = htons(kRelayPort);
 	inet_pton(AF_INET, kRelayHost, &a.sin_addr);
+	// The lab only (never set for a player): POKECOOP_RELAY_ADDR=ip:port sends the room through a local
+	// proxy that adds the latency and the cuts of a real Internet line.
+	if (const char* lab = getenv("POKECOOP_RELAY_ADDR")) {
+		const std::string v = lab;
+		const size_t c = v.rfind(':');
+		if (c != std::string::npos) {
+			inet_pton(AF_INET, v.substr(0, c).c_str(), &a.sin_addr);
+			a.sin_port = htons(uint16_t(atoi(v.c_str() + c + 1)));
+		}
+	}
 	if (connect(s, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) != 0) {
 		closeSocket(s);
 		return kNoSocket;
@@ -869,6 +885,28 @@ void runHost() {
 		fclose(f);
 	}
 	postCode(code);
+	{
+		std::string origin, secret;
+		{
+			std::lock_guard<std::mutex> g(co.lock);
+			if (co.rescueSecret.empty()) {
+				co.rescueSecret = CoopRescue::newSecret();
+				co.rescueOrigin = code;
+			}
+			origin = co.rescueOrigin;
+			secret = co.rescueSecret;
+		}
+		if (code != origin) {
+			std::thread([origin, secret, code]() {
+				for (int i = 0; i < 6; ++i) {
+					if (CoopRescue::put(origin, secret, code)) {
+						return;
+					}
+					std::this_thread::sleep_for(std::chrono::seconds(5));
+				}
+			}).detach();
+		}
+	}
 	setNonBlocking(control);
 	struct Pending {
 		Socket s;
@@ -974,6 +1012,14 @@ void runHost() {
 					p.s = kNoSocket;
 					const uint8_t you = uint8_t(seat);
 					appendFrame(peers[seat].tx, 0, kWelcome, &you, 1);
+					{
+						std::string key;
+						{
+							std::lock_guard<std::mutex> g(co.lock);
+							key = co.rescueOrigin + ":" + co.rescueSecret;
+						}
+						appendFrame(peers[seat].tx, 0, kRescue, key.data(), key.size());
+					}
 					std::string joined;
 					appendFrame(joined, uint8_t(seat), kJoined, nullptr, 0);
 					for (int o = 1; o < kSeats; ++o) {
@@ -1108,6 +1154,10 @@ void runJoin() {
 			if (kind == kWelcome && data.size() == 1) {
 				std::lock_guard<std::mutex> g(co.lock);
 				co.seat = uint8_t(data[0]);
+			} else if (kind == kRescue && data.size() > 33 && data[data.size() - 33] == ':') {
+				std::lock_guard<std::mutex> g(co.lock);
+				co.rescueOrigin = data.substr(0, data.size() - 33);
+				co.rescueSecret = data.substr(data.size() - 32);
 			} else {
 				deliver(seat, kind, data);
 			}
@@ -1227,6 +1277,21 @@ void networkThread() {
 			runHost();
 		} else {
 			runJoin();
+			// No room found: the host may be back under a new code that only the project's server knows.
+			std::string origin, secret, have;
+			{
+				std::lock_guard<std::mutex> g(co.lock);
+				origin = co.rescueOrigin;
+				secret = co.rescueSecret;
+				have = co.code;
+			}
+			if (!secret.empty()) {
+				const std::string fresh = CoopRescue::get(origin, secret);
+				if (!fresh.empty() && fresh != have) {
+					std::lock_guard<std::mutex> g(co.lock);
+					co.code = fresh;
+				}
+			}
 		}
 		std::this_thread::sleep_for(std::chrono::seconds(6));
 	}

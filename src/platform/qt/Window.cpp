@@ -763,7 +763,7 @@ void Window::showEvent(QShowEvent* event) {
 	bool maximized = m_config->getQtOption("maximized").toBool();
 	QRect geom = windowHandle()->screen()->availableGeometry();
 	if (getenv("GBA_LAB")) {
-		move(-20000, 100);  // Pokemon Coop's test lab: off screen (main.cpp), before it is visible
+		move(-20000, 100); setWindowOpacity(0.0);  // Pokemon Coop's test lab: off screen (main.cpp), before it is visible
 	} else if (!windowPos.isNull() && geom.contains(windowPos.toPoint())) {
 		move(windowPos.toPoint());
 	} else {
