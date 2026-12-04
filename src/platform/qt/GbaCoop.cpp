@@ -3,6 +3,7 @@
 #include "CoopBlackjack.h"
 #include "CoopLook.h"
 #include "CoopRescue.h"
+#include "CoopNotice.h"
 #include "CoopRoulette.h"
 #include "CoopNuzlocke.h"
 #include "CoopTrade.h"
@@ -15,6 +16,11 @@
 #include <mgba/internal/gba/gba.h>
 #include <mgba/internal/gba/io.h>
 #include <mgba-util/vfs.h>
+
+#include <QApplication>
+#include <QKeyEvent>
+#include <QMetaObject>
+#include <QWidget>
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -34,8 +40,11 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cctype>
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
+#include <ctime>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -65,6 +74,10 @@ bool screenLab(const std::string& op, std::istringstream& args, std::vector<std:
 bool lookLab(mCore* core, const std::string& op, std::istringstream& args, std::vector<std::string>& out);
 // The menu between two players (below, with the mods).
 bool tradeLab(mCore* core, const std::string& op, std::istringstream& args, std::vector<std::string>& out);
+// The Game Boy games' mods (CoopGbMods.h).
+namespace gbmods {
+bool labOp(mCore* core, const std::string& op, std::istringstream& args, std::vector<std::string>& out);
+}
 
 struct Lab {
 	bool checked = false;
@@ -185,6 +198,31 @@ void labStep(mCore* core, uint32_t* pixels, unsigned width, unsigned height, uns
 				lab.pressKeys = mask;
 				lab.pressLeft = n;
 			}
+		} else if (op == "qtdown" || op == "qtup") {
+			// qtdown/qtup <key>: a real Qt key event (the letter, or 0x<Qt::Key code>) sent to the
+			// window, so that the keyboard map of the player's config.ini is what is tested.
+			std::string name;
+			cmd >> name;
+			int code = 0;
+			if (name.size() == 1) {
+				code = toupper(static_cast<unsigned char>(name[0]));
+			} else {
+				code = static_cast<int>(strtol(name.c_str(), nullptr, 0));
+			}
+			if (!code) {
+				lab.out.push_back("touche Qt inconnue " + name);
+				labFinish("error");
+				return;
+			}
+			const QEvent::Type type = op == "qtdown" ? QEvent::KeyPress : QEvent::KeyRelease;
+			QMetaObject::invokeMethod(qApp, [code, type]() {
+				for (QWidget* w : QApplication::topLevelWidgets()) {
+					if (w->isWindow() && !strcmp(w->metaObject()->className(), "QGBA::Window")) {
+						QKeyEvent ev(type, code, Qt::NoModifier);
+						QApplication::sendEvent(w, &ev);
+					}
+				}
+			}, Qt::QueuedConnection);
 		} else if (op == "release") {
 			lab.heldKeys = 0;
 		} else if (op == "wait") {
@@ -280,6 +318,7 @@ void labStep(mCore* core, uint32_t* pixels, unsigned width, unsigned height, uns
 		} else if (screenLab(op, cmd, lab.out)) {
 		} else if (lookLab(core, op, cmd, lab.out)) {
 		} else if (tradeLab(core, op, cmd, lab.out)) {
+		} else if (gbmods::labOp(core, op, cmd, lab.out)) {
 		} else if (PmdRed::lab(core, op, cmd, lab.out)) {
 		} else if (op == "log") {
 			std::string rest;
@@ -455,6 +494,7 @@ enum : uint8_t {
 	kMail = 8,      // a joiner to the host: the code of its mailbox room (see mailboxThread), not relayed
 	kPmd = 9,       // Pokemon Mystery Dungeon Red Rescue Team: PmdRed's message (where, look, host's seed)
 	kRescue = 10,   // the host to a new joiner: "first code:secret", the key of the fallback channel (CoopRescue.h)
+	kBeat = 11,     // every 2 s, both ways, no data: "still here" (older versions ignore it, see Link::quiet)
 };
 
 #ifdef _WIN32
@@ -462,6 +502,7 @@ using Socket = SOCKET;
 constexpr Socket kNoSocket = INVALID_SOCKET;
 void closeSocket(Socket s) { closesocket(s); }
 bool wouldBlock() { return WSAGetLastError() == WSAEWOULDBLOCK; }
+int lastErr() { return WSAGetLastError(); }
 void setNonBlocking(Socket s) {
 	u_long on = 1;
 	ioctlsocket(s, FIONBIO, &on);
@@ -471,6 +512,7 @@ using Socket = int;
 constexpr Socket kNoSocket = -1;
 void closeSocket(Socket s) { close(s); }
 bool wouldBlock() { return errno == EAGAIN || errno == EWOULDBLOCK; }
+int lastErr() { return errno; }
 void setNonBlocking(Socket s) { fcntl(s, F_SETFL, fcntl(s, F_GETFL, 0) | O_NONBLOCK); }
 #endif
 
@@ -578,6 +620,92 @@ int16_t rds16(mCore* c, uint32_t a) { return int16_t(c->busRead16(c, a)); }
 
 // ---- network: the room through the relay
 
+// ---- the journal (coop-gba.log): one wall-clock line per network event, and every 5 s per link its
+// bytes, frames by kind, the age of the last frame and the queue.  What a "report a bug" attaches, from
+// both sides.  Nothing personal: an address is written with its last octet masked.
+
+std::mutex gLogLock;
+
+const char* osName() {
+#ifdef _WIN32
+	return "Windows";
+#elif defined(__APPLE__)
+	return "macOS";
+#else
+	return "Linux";
+#endif
+}
+
+// The journal file, opened once (caller holds gLogLock): the version and the system first.
+FILE* logOpen() {
+	if (!co.log) {
+		const char* path = getenv("POKECOOP_GBA_LOG");
+		if (!path || !(co.log = fopen(path, "w"))) {
+			return nullptr;
+		}
+		const char* v = getenv("POKECOOP_VERSION");
+		fprintf(co.log, "# Pokemon Coop GBA wire=%d build=%s %s os=%s mode=%s\n", kWireVersion, __DATE__, __TIME__, osName(),
+		        co.mode.c_str());
+		if (v) {
+			fprintf(co.log, "# version=%s\n", v);
+		}
+		fflush(co.log);
+	}
+	return co.log;
+}
+
+// Dotted quads lose their last octet: 1.2.3.4 becomes 1.2.3.x.
+std::string maskIp(const std::string& in) {
+	std::string out;
+	size_t i = 0;
+	while (i < in.size()) {
+		size_t j = i;
+		int dots = 0;
+		while (j < in.size() && (isdigit(static_cast<unsigned char>(in[j])) || (in[j] == '.' && dots < 3 && ++dots))) {
+			++j;
+		}
+		if (dots == 3 && j > i && in[j - 1] != '.') {
+			const size_t last = in.rfind('.', j - 1);
+			out.append(in, i, last - i + 1);
+			out += 'x';
+			i = j;
+		} else if (j > i) {
+			out.append(in, i, j - i);
+			i = j;
+		} else {
+			out += in[i++];
+		}
+	}
+	return out;
+}
+
+void netLog(const char* fmt, ...) {
+	char text[400];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(text, sizeof(text), fmt, ap);
+	va_end(ap);
+	const auto wall = std::chrono::system_clock::now();
+	const time_t t = std::chrono::system_clock::to_time_t(wall);
+	const int ms = int(std::chrono::duration_cast<std::chrono::milliseconds>(wall.time_since_epoch()).count() % 1000);
+	tm lt{};
+#ifdef _WIN32
+	localtime_s(&lt, &t);
+#else
+	localtime_r(&t, &lt);
+#endif
+	std::lock_guard<std::mutex> g(gLogLock);
+	if (FILE* f = logOpen()) {
+		fprintf(f, "%02d:%02d:%02d.%03d NET %s\n", lt.tm_hour, lt.tm_min, lt.tm_sec, ms, maskIp(text).c_str());
+		fflush(f);
+	}
+}
+
+const char* kindName(uint8_t k) {
+	static const char* const names[] = { "?", "pos", "look", "soul", "left", "welcome", "joined", "trade", "mail", "pmd", "rescue", "beat" };
+	return k < sizeof(names) / sizeof(names[0]) ? names[k] : "?";
+}
+
 Socket dial() {
 	Socket s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
 	if (s == kNoSocket) {
@@ -597,10 +725,16 @@ Socket dial() {
 			a.sin_port = htons(uint16_t(atoi(v.c_str() + c + 1)));
 		}
 	}
+	char shown[INET_ADDRSTRLEN] = "?";
+	inet_ntop(AF_INET, &a.sin_addr, shown, sizeof(shown));
+	const auto began = std::chrono::steady_clock::now();
 	if (connect(s, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) != 0) {
+		netLog("relais %s:%d connexion impossible (erreur %d)", shown, int(ntohs(a.sin_port)), lastErr());
 		closeSocket(s);
 		return kNoSocket;
 	}
+	netLog("relais %s:%d connecte en %d ms", shown, int(ntohs(a.sin_port)),
+	       int(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count()));
 	int yes = 1;
 	setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&yes), sizeof(yes));
 	return s;
@@ -693,6 +827,77 @@ void appendFrame(std::string& out, uint8_t seat, uint8_t kind, const void* data,
 struct Link {
 	Socket s = kNoSocket;
 	std::string rx, tx;
+	// A stream can die without a word (a line that drops everything after the first packets, a PC that
+	// slept): TCP then takes minutes to notice, the host keeps a ghost seat and the joiner waits for
+	// nothing.  Once the other side has shown it talks every second (a position, or a beat), a few
+	// seconds of silence mean it is gone (quiet(): the host waits 8, a joiner 6).  Before that (a peer
+	// that never spoke) ghost() frees the seat 15 s after its "OK".
+	std::chrono::steady_clock::time_point lastRx = std::chrono::steady_clock::now();
+	std::chrono::steady_clock::time_point born = std::chrono::steady_clock::now();
+	std::chrono::steady_clock::time_point lastStat = std::chrono::steady_clock::now();
+	bool talks = false;
+	// The journal: totals, frames by kind (received, queued to send), the reason the link ended.
+	uint64_t rxB = 0, txB = 0, sRxB = 0, sTxB = 0;
+	uint32_t rxK[16] = {}, txK[16] = {}, sRxK[16] = {}, sTxK[16] = {};
+	size_t scanned = 0;        // bytes of tx whose frames are already counted
+	std::string why;
+	void heard(uint8_t kind) {
+		lastRx = std::chrono::steady_clock::now();
+		talks = talks || kind == kPos || kind == kBeat;
+		rxK[kind & 15]++;
+	}
+	bool quiet(int secs) const { return talks && std::chrono::steady_clock::now() - lastRx > std::chrono::seconds(secs); }
+	bool ghost() const { return !talks && std::chrono::steady_clock::now() - born > std::chrono::seconds(15); }
+	void opened() {
+		const auto now = std::chrono::steady_clock::now();
+		lastRx = born = lastStat = now;
+		talks = false;
+		rxB = txB = sRxB = sTxB = 0;
+		memset(rxK, 0, sizeof(rxK));
+		memset(txK, 0, sizeof(txK));
+		memset(sRxK, 0, sizeof(sRxK));
+		memset(sTxK, 0, sizeof(sTxK));
+		scanned = 0;
+		why.clear();
+	}
+	std::string kinds(const uint32_t* now, uint32_t* before) const {
+		std::string out;
+		for (int k = 1; k < 16; ++k) {
+			if (now[k] != before[k]) {
+				char one[40];
+				snprintf(one, sizeof(one), "%s%s=%u", out.empty() ? "" : ",", kindName(uint8_t(k)), now[k] - before[k]);
+				out += one;
+				before[k] = now[k];
+			}
+		}
+		return out.empty() ? std::string("-") : out;
+	}
+	// Every 5 s, and once more when the link ends.
+	void report(const char* tag, bool force = false) {
+		const auto now = std::chrono::steady_clock::now();
+		if (!force && now - lastStat < std::chrono::seconds(5)) {
+			return;
+		}
+		lastStat = now;
+		const std::string a = kinds(rxK, sRxK), b = kinds(txK, sTxK);
+		netLog("%s rx=%lluo(+%llu) tx=%lluo(+%llu) recu[%s] envoye[%s] age=%dms file_tx=%zuo talks=%d", tag,
+		       (unsigned long long)rxB, (unsigned long long)(rxB - sRxB), (unsigned long long)txB, (unsigned long long)(txB - sTxB),
+		       a.c_str(), b.c_str(),
+		       int(std::chrono::duration_cast<std::chrono::milliseconds>(now - lastRx).count()), tx.size(), talks ? 1 : 0);
+		sRxB = rxB;
+		sTxB = txB;
+	}
+	// Counts the frames queued since the last look (every frame is whole).
+	void scanTx() {
+		while (tx.size() >= scanned + kFrameHead) {
+			const size_t size = uint8_t(tx[scanned + 4]) | (size_t(uint8_t(tx[scanned + 5])) << 8);
+			if (tx.size() < scanned + kFrameHead + size) {
+				break;
+			}
+			txK[uint8_t(tx[scanned + 3]) & 15]++;
+			scanned += kFrameHead + size;
+		}
+	}
 
 	bool up() const { return s != kNoSocket; }
 	void shut() {
@@ -702,6 +907,9 @@ struct Link {
 		s = kNoSocket;
 		rx.clear();
 		tx.clear();
+		scanned = 0;
+		talks = false;
+		lastRx = std::chrono::steady_clock::now();
 	}
 	// Reads what came: false when the stream is gone.
 	bool fill() {
@@ -710,27 +918,41 @@ struct Link {
 			const int r = recv(s, buffer, int(sizeof(buffer)), 0);
 			if (r > 0) {
 				rx.append(buffer, size_t(r));
+				rxB += uint64_t(r);
 				if (rx.size() > (1u << 20)) {
+					why = "file de reception trop pleine";
 					return false;
 				}
 				continue;
 			}
-			return r < 0 && wouldBlock();
+			if (r < 0 && wouldBlock()) {
+				return true;
+			}
+			why = r == 0 ? std::string("fermeture recv=0 (l'autre bout ou le relais a ferme)") : "erreur recv " + std::to_string(lastErr());
+			return false;
 		}
 	}
 	// Sends what it can: false when the stream is gone, or so far behind it is as good as gone.
 	bool flush() {
+		scanTx();
 		while (!tx.empty()) {
 			const int r = send(s, tx.data(), int(std::min<size_t>(tx.size(), 1 << 16)), 0);
 			if (r > 0) {
 				tx.erase(0, size_t(r));
+				scanned = scanned > size_t(r) ? scanned - size_t(r) : 0;
+				txB += uint64_t(r);
 			} else if (r < 0 && wouldBlock()) {
 				break;
 			} else {
+				why = "erreur send " + std::to_string(r < 0 ? lastErr() : 0);
 				return false;
 			}
 		}
-		return tx.size() < (1u << 20);
+		if (tx.size() >= (1u << 20)) {
+			why = "file d'envoi trop pleine (" + std::to_string(tx.size()) + " o)";
+			return false;
+		}
+		return true;
 	}
 	// The next whole frame: 1 one, 0 none yet, -1 the stream makes no sense.
 	int next(uint8_t& seat, uint8_t& kind, std::string& data) {
@@ -865,16 +1087,20 @@ std::atomic<bool> gLabCut{false};
 void runHost() {
 	Socket control = dial();
 	if (control == kNoSocket) {
+		netLog("hote: relais injoignable, nouvel essai plus tard");
 		return;
 	}
 	std::string line;
 	const std::string hello = "PMRELAY1 HOST " + std::to_string(kWireVersion) + " " + safeName(co.name) + "\n";
 	sendAll(control, hello.data(), int(hello.size()));
+	netLog("hote: HOST envoye");
 	if (!readLine(control, line, 20000) || line.rfind("OK ", 0) != 0) {
+		netLog("hote: reponse du relais a HOST: %s", line.empty() ? "aucune (delai ou fermeture)" : line.c_str());
 		closeSocket(control);
 		return;
 	}
 	const std::string code = line.substr(3);
+	netLog("hote: reponse HOST OK, salon %s", code.c_str());
 	{
 		std::lock_guard<std::mutex> g(co.lock);
 		co.roomCode = code;
@@ -918,8 +1144,13 @@ void runHost() {
 	std::string controlPartial;
 	auto lastPos = std::chrono::steady_clock::now() - std::chrono::seconds(2);
 	auto lastControl = std::chrono::steady_clock::now();
+	auto lastBeat = std::chrono::steady_clock::now();
 
 	const auto drop = [&](int seat) {
+		peers[seat].report(("siege " + std::to_string(seat) + " bilan").c_str(), true);
+		netLog("siege %d depart apres %d s: %s", seat,
+		       int(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - peers[seat].born).count()),
+		       peers[seat].why.empty() ? "raison inconnue" : peers[seat].why.c_str());
 		peers[seat].shut();
 		std::string left;
 		appendFrame(left, uint8_t(seat), kLeft, nullptr, 0);
@@ -933,7 +1164,11 @@ void runHost() {
 
 	bool alive = true;
 	while (alive) {
-		const std::string mine = collect(0, lastPos);
+		std::string mine = collect(0, lastPos);
+		if (std::chrono::steady_clock::now() - lastBeat > std::chrono::seconds(2)) {
+			lastBeat = std::chrono::steady_clock::now();
+			appendFrame(mine, 0, kBeat, nullptr, 0);
+		}
 		bool any = false;
 		for (int s = 1; s < kSeats; ++s) {
 			if (peers[s].up()) {
@@ -976,22 +1211,29 @@ void runHost() {
 				if (line.rfind("PING", 0) == 0) {
 					sendAll(control, "PONG\n", 5);
 				} else if (line.rfind("JOIN ", 0) == 0) {
+					netLog("hote: JOIN recu du relais (ticket %s), %zu en attente", line.substr(5, 40).c_str(), pending.size());
 					Socket s = dial();
 					if (s == kNoSocket) {
+						netLog("hote: ACCEPT impossible, relais injoignable");
 						continue;
 					}
 					const std::string accept = "PMRELAY1 ACCEPT " + code + " " + line.substr(5) + "\n";
 					sendAll(s, accept.data(), int(accept.size()));
+					netLog("hote: ACCEPT envoye");
 					setNonBlocking(s);
 					pending.push_back({ s, std::string(), now + std::chrono::seconds(20) });
+				} else if (line.rfind("PONG", 0) != 0) {
+					netLog("hote: ligne du relais sur la voie de controle: %s", line.substr(0, 60).c_str());
 				}
 			}
 			if (got < 0) {
+				netLog("hote: voie de controle du relais perdue (%s)", lastErr() ? ("erreur " + std::to_string(lastErr())).c_str() : "fermee");
 				alive = false;
 			}
 		}
 		// The relay never stays quiet that long: it pings every few seconds.
 		if (now - lastControl > std::chrono::seconds(120) || gLabCut.exchange(false)) {
+			netLog("hote: voie de controle abandonnee (silence du relais ou coupure de labo)");
 			alive = false;
 		}
 
@@ -1000,6 +1242,13 @@ void runHost() {
 			Pending& p = pending[i];
 			const int got = FD_ISSET(p.s, &rd) ? pollLine(p.s, p.partial, line) : 0;
 			bool done = got != 0 || now > p.until;
+			if (got == 1) {
+				netLog("hote: reponse sur la connexion ACCEPT: %s", line.substr(0, 40).c_str());
+			} else if (got < 0) {
+				netLog("hote: la connexion ACCEPT s'est fermee avant le OK");
+			} else if (now > p.until) {
+				netLog("hote: la connexion ACCEPT n'a rien recu en 20 s, abandon");
+			}
 			if (got == 1 && line.rfind("OK", 0) == 0) {
 				int seat = 0;
 				for (int s = 1; s < kSeats && !seat; ++s) {
@@ -1009,6 +1258,8 @@ void runHost() {
 				}
 				if (seat) {
 					peers[seat].s = p.s;
+					peers[seat].opened();
+					netLog("hote: siege %d attribue", seat);
 					p.s = kNoSocket;
 					const uint8_t you = uint8_t(seat);
 					appendFrame(peers[seat].tx, 0, kWelcome, &you, 1);
@@ -1028,6 +1279,8 @@ void runHost() {
 						}
 					}
 					deliver(seat, kJoined, std::string());   // ours again too
+				} else {
+					netLog("hote: OK recu mais plus de siege libre, connexion refusee");
 				}
 			}
 			if (done) {
@@ -1051,6 +1304,7 @@ void runHost() {
 			std::string data;
 			int got = 0;
 			while (ok && (got = l.next(seat, kind, data)) == 1) {
+				l.heard(kind);
 				if (kind == kMail && !data.empty() && data.size() <= 12) {
 					std::lock_guard<std::mutex> g(co.lock);
 					if (std::find(co.mailCodes.begin(), co.mailCodes.end(), data) == co.mailCodes.end()) {
@@ -1074,7 +1328,19 @@ void runHost() {
 				deliver(s, kind, data);
 			}
 			if (ok && got < 0) {
+				l.why = "flux incoherent (trame inconnue)";
 				ok = false;
+			}
+			if (ok && l.quiet(8)) {
+				l.why = "silence depuis plus de 8 s alors qu'il parlait";
+				ok = false;   // silent: free the seat (the joiner, if alive, comes back to the first free one)
+			}
+			if (ok && l.ghost()) {
+				l.why = "siege fantome: rien envoye en 15 s apres le OK";
+				ok = false;   // a seat that never said a word (a code check that left, a stuck first try)
+			}
+			if (ok) {
+				l.report(("siege " + std::to_string(s)).c_str());
 			}
 			if (!ok) {
 				drop(s);
@@ -1096,10 +1362,12 @@ void runHost() {
 	forgetAll();
 }
 
-void runJoin() {
+// True when the relay said OK (a link was up), so a loss of it is worth a quick return.
+bool runJoin() {
 	Socket s = dial();
 	if (s == kNoSocket) {
-		return;
+		netLog("invite: relais injoignable");
+		return false;
 	}
 	std::string room;
 	{
@@ -1108,14 +1376,22 @@ void runJoin() {
 	}
 	const std::string hello = "PMRELAY1 JOIN " + room + " " + std::to_string(kWireVersion) + " " + safeName(co.name) + "\n";
 	sendAll(s, hello.data(), int(hello.size()));
+	netLog("invite: JOIN envoye (salon %s)", room.c_str());
 	std::string line;
 	if (!readLine(s, line, 20000) || line.rfind("OK", 0) != 0) {
+		netLog("invite: reponse du relais a JOIN: %s", line.empty() ? "aucune (delai ou fermeture)" : line.substr(0, 60).c_str());
+		if (line.rfind("ERR NOROOM", 0) == 0) {
+			CoopNotice::roomMissing();   // a first try with an unknown code: the banner says so
+		}
 		closeSocket(s);
-		return;
+		return false;
 	}
+	CoopNotice::linked();
+	netLog("invite: reponse JOIN %s", line.substr(0, 40).c_str());
 	setNonBlocking(s);
 	Link host;
 	host.s = s;
+	host.opened();
 	{
 		std::lock_guard<std::mutex> g(co.lock);
 		co.linkUp = true;
@@ -1124,8 +1400,14 @@ void runJoin() {
 	}
 	auto lastPos = std::chrono::steady_clock::now() - std::chrono::seconds(2);
 	std::string mailSent;
+	auto lastBeat = std::chrono::steady_clock::now();
+	host.lastRx = lastBeat;
 	while (true) {
 		host.tx += collect(0xFF, lastPos);
+		if (std::chrono::steady_clock::now() - lastBeat > std::chrono::seconds(2)) {
+			lastBeat = std::chrono::steady_clock::now();
+			appendFrame(host.tx, 0xFF, kBeat, nullptr, 0);
+		}
 		std::string mail;
 		{
 			std::lock_guard<std::mutex> g(co.lock);
@@ -1147,11 +1429,17 @@ void runJoin() {
 		if (FD_ISSET(host.s, &rd) && !host.fill()) {
 			break;
 		}
+		host.report("hote");
 		uint8_t seat, kind;
 		std::string data;
 		int got;
 		while ((got = host.next(seat, kind, data)) == 1) {
+			host.heard(kind);
+			if (kind == kBeat) {
+				continue;
+			}
 			if (kind == kWelcome && data.size() == 1) {
+				netLog("invite: siege attribue %d", int(data[0]));
 				std::lock_guard<std::mutex> g(co.lock);
 				co.seat = uint8_t(data[0]);
 			} else if (kind == kRescue && data.size() > 33 && data[data.size() - 33] == ':') {
@@ -1162,12 +1450,23 @@ void runJoin() {
 				deliver(seat, kind, data);
 			}
 		}
-		if (got < 0 || !host.flush() || gLabCut.exchange(false)) {
+		if (got < 0 || !host.flush() || host.quiet(6) || gLabCut.exchange(false)) {
+			if (got < 0) {
+				host.why = "flux incoherent (trame inconnue)";
+			} else if (host.why.empty() && host.quiet(6)) {
+				host.why = "plus rien recu depuis plus de 6 s alors que l'hote parlait: reconnexion";
+			} else if (host.why.empty()) {
+				host.why = "coupure de labo";
+			}
 			break;
 		}
 	}
+	host.report("hote bilan", true);
+	netLog("invite: liaison finie apres %d s: %s", int(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - host.born).count()),
+	       host.why.empty() ? "raison inconnue" : host.why.c_str());
 	host.shut();
 	forgetAll();
+	return true;
 }
 
 // A room code as the relay makes them: letters and digits.
@@ -1272,11 +1571,12 @@ void networkThread() {
 #else
 	signal(SIGPIPE, SIG_IGN);
 #endif
+	bool linkedBefore = false;
 	while (true) {
 		if (co.mode == "host") {
 			runHost();
 		} else {
-			runJoin();
+			linkedBefore = runJoin();
 			// No room found: the host may be back under a new code that only the project's server knows.
 			std::string origin, secret, have;
 			{
@@ -1285,7 +1585,7 @@ void networkThread() {
 				secret = co.rescueSecret;
 				have = co.code;
 			}
-			if (!secret.empty()) {
+			if (!linkedBefore && !secret.empty()) {
 				const std::string fresh = CoopRescue::get(origin, secret);
 				if (!fresh.empty() && fresh != have) {
 					std::lock_guard<std::mutex> g(co.lock);
@@ -1293,7 +1593,12 @@ void networkThread() {
 				}
 			}
 		}
-		std::this_thread::sleep_for(std::chrono::seconds(6));
+		// A link that was up and went silent (a frozen direction): back at once, not after the slow retry
+		// kept for a relay that does not answer or a wrong code.
+		const int wait = linkedBefore && co.mode != "host" ? 1 : CoopNotice::retrySeconds(6);
+		linkedBefore = false;
+		netLog("%s: nouvel essai dans %d s", co.mode == "host" ? "hote" : "invite (reconnexion)", wait);
+		std::this_thread::sleep_for(std::chrono::seconds(wait));
 	}
 }
 
@@ -1754,11 +2059,9 @@ void writeLog(const char* state) {
 	if (co.frame % 30 || state == co.lastLog) {
 		return;
 	}
-	if (!co.log) {
-		const char* path = getenv("POKECOOP_GBA_LOG");
-		if (!path || !(co.log = fopen(path, "w"))) {
-			return;
-		}
+	std::lock_guard<std::mutex> g(gLogLock);
+	if (!logOpen()) {
+		return;
 	}
 	co.lastLog = state;
 	fprintf(co.log, "%u %s\n", co.frame, state);
@@ -6010,6 +6313,9 @@ bool duelOn() {
 	return tr.game.eb.phase != EmeraldBattle::Off || gbt.fighting();
 }
 
+// The Game Boy games' roulette, blackjack, money, Soul Link and level cap.
+#include "CoopGbMods.h"
+
 // Under rm.lock (the L+R panel is filtered there).
 void sendEmote(int id) {
 	tr.session.emote(tr.game, uint8_t(id));
@@ -6309,6 +6615,10 @@ void frame(mCore* core, uint32_t* pixels, unsigned width, unsigned height, unsig
 		if (core->platform(core) == mPLATFORM_GB) {
 			coopFrame(core);
 			gGbOn = co.gb && co.online;
+			gbmods::frame(core);
+			const auto put = [&](int x, int y, uint8_t r, uint8_t gr, uint8_t b) {
+				plot(x, y, rgb(r, gr, b));
+			};
 			if (gGbOn) {
 				std::lock_guard<std::mutex> g(rm.lock);
 				if (!gbl.configured) {
@@ -6323,17 +6633,31 @@ void frame(mCore* core, uint32_t* pixels, unsigned width, unsigned height, unsig
 				if (!tradeMenuOpen()) {
 					keys = lk.panel.filter(keys, gbl);
 				}
-				keys = tradeKeys(core, keys, lk.panel.isOpen());
+				keys = tradeKeys(core, keys, lk.panel.isOpen() || (gbmods::casinoOn && rm.roulette.isOpen()));
 				keys = gbl.tick(keys);
+				keys = gbmods::keys(keys);
 				core->setKeys(core, keys);
 				if (pixels) {
-					const auto put = [&](int x, int y, uint8_t r, uint8_t gr, uint8_t b) {
-						plot(x, y, rgb(r, gr, b));
-					};
 					lk.panel.draw(gGameW, gGameH, put, -1);
 					tr.session.draw(gGameW, gGameH, put);
+					gbmods::draw(gGameW, gGameH, put);
+				}
+			} else if (gbmods::casinoOn || nz.engine.enabled()) {
+				// Alone, or before the link is up: the roulette, the blackjack and the Soul Link banners.
+				std::lock_guard<std::mutex> g(rm.lock);
+				if (gbmods::casinoOn) {
+					core->setKeys(core, gbmods::keys(rm.realKeys.load() & 0x3FF));
+				}
+				if (pixels) {
+					gbmods::draw(gGameW, gGameH, put);
 				}
 			}
+			gbmods::soulLink();
+		}
+		if (pixels) {
+			CoopNotice::draw(gGameW, gGameH, [&](int x, int y, uint8_t r, uint8_t gr, uint8_t b) {
+				plot(x, y, rgb(r, gr, b));
+			});
 		}
 		labFrame(core, pixels, width, height, stride);
 		return;
@@ -6378,6 +6702,11 @@ void frame(mCore* core, uint32_t* pixels, unsigned width, unsigned height, unsig
 	if (pixels && width >= 240 && height >= 160) {
 		std::lock_guard<std::mutex> g(rm.lock);
 		tr.session.draw(int(width), int(height), [&](int x, int y, uint8_t r, uint8_t gr, uint8_t b) {
+			pixels[y * stride + x] = rgb(r, gr, b);
+		});
+	}
+	if (pixels && width >= 240 && height >= 160) {
+		CoopNotice::draw(int(width), int(height), [&](int x, int y, uint8_t r, uint8_t gr, uint8_t b) {
 			pixels[y * stride + x] = rgb(r, gr, b);
 		});
 	}

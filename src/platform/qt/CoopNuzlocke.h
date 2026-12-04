@@ -38,6 +38,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <cwchar>
 #include <map>
@@ -74,6 +75,25 @@ struct Game {
 	virtual bool setExp(int slot, uint32_t exp) = 0;
 	// Badges owned (3DS: the milestones passed, see the launcher's caps), -1 when unknown.
 	virtual int badges() = 0;
+
+	// Removing the dead (Game Boy games only for now: the others keep the old rule, the HP held at 0).
+	struct Removal {
+		uint8_t item = 0;     // what the Pokemon held (the game's own item number), 0: nothing
+		uint8_t where = 0;    // 0 nowhere (no item, or nowhere to put it), 1 the bag, 2 the PC's item storage
+	};
+	struct BoxMon {
+		Mon mon;
+		int handle = 0;       // the game's own way to find it again: removeBoxMon() takes it back
+	};
+	// True when the game's memory can be rewritten without harm: on the map, nothing open, no battle, no save.
+	virtual bool canRemove() { return false; }
+	// Takes a Pokemon out of the party (the other ones close up, the held item goes back to the bag).
+	virtual bool removeMon(int slot, Removal& r) { (void)slot; (void)r; return false; }
+	// The Pokemon of the PC boxes; the same for one of them.
+	virtual bool boxMons(std::vector<BoxMon>& out) { (void)out; return false; }
+	virtual bool removeBoxMon(int handle, Removal& r) { (void)handle; (void)r; return false; }
+	// True when a whole dead party keeps its HP at 0 (a whiteout would heal it otherwise).
+	virtual bool keepsDeadDown() { return false; }
 };
 
 // EXP needed to reach a level, for the six curves in the games' order (gen 3 to 7):
@@ -252,7 +272,7 @@ inline const char* speciesName(int n) {
 class Engine {
 public:
 	// A value has to stay the same this many frames before it counts (a death, a new Pokemon).
-	enum : int { kSteadyFrames = 30, kBannerFrames = 270, kSendEvery = 180 };
+	enum : int { kSteadyFrames = 30, kBannerFrames = 270, kSendEvery = 180, kSafeFrames = 90, kBoxScanEvery = 120 };
 
 	// From the environment, once at start.
 	void configure() {
@@ -354,6 +374,9 @@ public:
 			if (cap > 0) {
 				capSlot(game, i, m, cap);
 			}
+		}
+		if (m_soulLink) {
+			removeDead(game, party, count);
 		}
 		flush();
 	}
@@ -515,7 +538,8 @@ private:
 		bool dead = false;
 	};
 
-	void soulLinkSlot(Game& game, int slot, const Mon& m, Slot& s) {
+	// A Pokemon seen for the first time: the player's Pokemon of its place, or outside the rules.
+	void claim(const Mon& m) {
 		const auto mine = m_captures.find(m.location);
 		const bool known = (mine != m_captures.end() && mine->second.id == m.id) || m_extras.count(m.id) || m_dead.count(m.id);
 		if (!known) {
@@ -539,6 +563,10 @@ private:
 				say(std::string(speciesName(m.species)) + " EST HORS R\002GLE : ZONE D\002JA PRISE");
 			}
 		}
+	}
+
+	void soulLinkSlot(Game& game, int slot, const Mon& m, Slot& s) {
+		claim(m);
 		const bool zoneMon = m_captures.count(m.location) && m_captures[m.location].id == m.id;
 		bool dead = m_dead.count(m.id) || (zoneMon && m_deadZones.count(m.location));
 		if (!dead && s.zeroFrames >= kSteadyFrames) {
@@ -568,11 +596,110 @@ private:
 		if (s.writes >= 20 && m_frame % 300 == 0) {
 			s.writes = 0;
 		}
-		if (dead && m.hp != 0 && s.writes < 20 && !m_partyLost) {
+		if (dead && m.hp != 0 && s.writes < 20 && (!m_partyLost || game.keepsDeadDown())) {
 			s.writes++;
 			if (game.setHp(slot, 0)) {
 				s.zeroFrames = kSteadyFrames;
 			}
+		}
+	}
+
+	bool isDeadMon(const Mon& m) const {
+		const auto c = m_captures.find(m.location);
+		const bool zoneMon = c != m_captures.end() && c->second.id == m.id;
+		return m_dead.count(m.id) || (zoneMon && m_deadZones.count(m.location));
+	}
+
+	// The dead leave: out of the party, then out of the PC, one at a time, once the game has been
+	// free (on the map, nothing open, no battle, no save) for a second and a half.  The last
+	// Pokemon of a party stays (the run is lost, its HP kept at 0).
+	void removeDead(Game& game, const Mon (&party)[6], int count) {
+		if (!game.canRemove()) {
+			m_safeFrames = 0;
+			return;
+		}
+		if (m_safeFrames < 1000) {
+			m_safeFrames++;
+		}
+		if (m_safeFrames < kSafeFrames || m_frame - m_lastRemove < 20) {
+			return;
+		}
+		int members = 0;
+		for (int i = 0; i < count; i++) {
+			members += party[i].id != 0 && !party[i].egg && party[i].species != 0;
+		}
+		for (int i = 0; i < count; i++) {
+			const Mon& m = party[i];
+			if (m.id == 0 || m.egg || m.species == 0 || m_slots[i].frames < kSteadyFrames || !isDeadMon(m) || members <= 1) {
+				continue;
+			}
+			Game::Removal r;
+			m_lastRemove = m_frame;
+			if (game.removeMon(i, r)) {
+				m_dead.insert(m.id);
+				m_dirty = true;
+				announce(m, r, false);
+				for (Slot& s : m_slots) {
+					s = Slot{};
+				}
+			}
+			return;
+		}
+		if (m_frame - m_lastBoxScan < kBoxScanEvery) {
+			return;
+		}
+		m_lastBoxScan = m_frame;
+		std::vector<Game::BoxMon> box;
+		if (!game.boxMons(box)) {
+			return;
+		}
+		for (const Game::BoxMon& b : box) {
+			claim(b.mon);
+		}
+		for (const Game::BoxMon& b : box) {
+			if (!isDeadMon(b.mon)) {
+				continue;
+			}
+			Game::Removal r;
+			m_lastRemove = m_frame;
+			if (game.removeBoxMon(b.handle, r)) {
+				m_dead.insert(b.mon.id);
+				m_dirty = true;
+				announce(b.mon, r, true);
+				m_lastBoxScan = 0;
+			}
+			return;
+		}
+	}
+
+	void announce(const Mon& m, const Game::Removal& r, bool pc) {
+		const std::string name = speciesName(m.species);
+		say(name + (pc ? " EST MORT : IL QUITTE LE PC" : " EST MORT : IL QUITTE TON \002QUIPE"));
+		if (r.item) {
+			say(r.where == 1 ? "SON OBJET EST DANS TON SAC" : r.where == 2 ? "SON OBJET EST AU PC DES OBJETS" : "SON OBJET EST PERDU : VOIR LE JOURNAL");
+		}
+		char line[160];
+		std::snprintf(line, sizeof(line), "%s (zone %u) est mort et a quitte %s", name.c_str(), unsigned(m.location), pc ? "le PC" : "l'equipe");
+		std::string text = line;
+		if (r.item) {
+			std::snprintf(line, sizeof(line), ", objet n.%u : %s", unsigned(r.item),
+			              r.where == 1 ? "rendu au sac" : r.where == 2 ? "range au PC des objets" : "PERDU, sac et PC des objets pleins");
+			text += line;
+		}
+		journal(text);
+	}
+
+	void journal(const std::string& text) {
+		if (m_statePath.empty()) {
+			return;
+		}
+		if (FILE* f = file::open(m_statePath + "/soullink-journal.txt", "ab")) {
+			char stamp[32] = "";
+			const std::time_t t = std::time(nullptr);
+			std::strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", std::localtime(&t));
+			const std::string line = std::string(stamp) + " " + text + "\n";
+			std::fwrite(line.data(), 1, line.size(), f);
+			std::fclose(f);
 		}
 	}
 
@@ -790,6 +917,9 @@ private:
 	uint64_t m_frame = 0;
 	uint64_t m_lastSend = 0;
 	uint64_t m_lastSave = 0;
+	uint64_t m_lastRemove = 0;
+	uint64_t m_lastBoxScan = 0;
+	int m_safeFrames = 0;
 	uint64_t m_bannerUntil = 0;
 	bool m_sendNow = true;
 	bool m_dirty = false;

@@ -13,11 +13,11 @@ BEGIN
             VALUE "CompanyName",        "Coop Link"
             VALUE "FileDescription",    "Coop Link GBA (based on mGBA)"
             VALUE "FileVersion",        "${LIB_VERSION_STRING}.0"
-            VALUE "InternalName",       "${BINARY_NAME}"
+            VALUE "InternalName",       "Coop Link GBA"
             VALUE "LegalCopyright",     "(c) 2013 - 2021 Jeffrey Pfau"
-            VALUE "OriginalFilename",   "${BINARY_NAME}"
+            VALUE "OriginalFilename",   "Coop Link GBA.exe"
             VALUE "ProductName",        "Coop Link GBA"
-            VALUE "ProductVersion",     "${BINARY_NAME}"
+            VALUE "ProductVersion",     "0.10.5"
         END
     END
 
